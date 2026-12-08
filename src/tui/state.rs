@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use crossterm::event::{KeyEvent, MouseEvent};
 
-use crate::api::{ApiError, AuditFilter, LeaseListFilter, UsageFilter};
+use crate::api::{ApiError, AuditFilter, FarmConfig, LeaseListFilter, UsageFilter};
 use crate::proto::{
     AuditEntry, DeviceView, HandoverResponse, HubEvent, LeaseMode, LeaseRequest, LeaseView, Platform, QueueView,
     StatusView, Usage, WhoAmI,
@@ -129,6 +129,13 @@ impl FetchSlot {
             self.last_ok_at = Some(ts);
         }
         true
+    }
+
+    /// Advance generation so any in-flight responses from a previous hub are ignored.
+    pub fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.in_flight = false;
+        self.last_ok_at = None;
     }
 }
 
@@ -572,6 +579,57 @@ pub struct DeviceRow {
     pub last_used: Option<i64>,
 }
 
+/// One selectable hub entry displayed in the Hub Switcher modal and Command Palette.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HubChoice {
+    pub name: String,
+    pub url: String,
+    pub auth: String,
+    pub is_local: bool,
+    pub active: bool,
+}
+
+/// Build the sorted list of selectable hubs from `cfg`, always placing `"local"` first
+/// followed by every configured `[hubs.<name>]` profile. Never exposes raw tokens.
+pub fn hub_choices_from_config(cfg: &FarmConfig, active_name: &str, active_url: &str) -> Vec<HubChoice> {
+    let local_active = active_name.eq_ignore_ascii_case("local");
+    let local_url = if local_active && !active_url.trim().is_empty() {
+        active_url.trim().trim_end_matches('/').to_string()
+    } else {
+        "embedded local daemon".to_string()
+    };
+
+    let mut choices = Vec::with_capacity(cfg.hubs.len() + 1);
+    choices.push(HubChoice {
+        name: "local".to_string(),
+        url: local_url,
+        auth: "local".to_string(),
+        is_local: true,
+        active: local_active,
+    });
+
+    for (name, prof) in &cfg.hubs {
+        let auth = if prof.token.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+            "token"
+        } else if prof.token_file.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+            "token-file"
+        } else if prof.token_command.as_ref().is_some_and(|c| !c.is_empty()) {
+            "token-cmd"
+        } else {
+            "tailscale"
+        };
+        choices.push(HubChoice {
+            name: name.clone(),
+            url: prof.url.trim().trim_end_matches('/').to_string(),
+            auth: auth.to_string(),
+            is_local: false,
+            active: !local_active && active_name == name,
+        });
+    }
+
+    choices
+}
+
 // ---------- Modals ----------
 
 /// Actionable item inside the Command Palette (`Ctrl+K` or `:`).
@@ -580,6 +638,9 @@ pub enum CommandTarget {
     Tab(Tab),
     Device(String),
     Agent(String),
+    HubSwitcher,
+    JoinHub,
+    SwitchHub(String),
     NewLease,
     ReleaseAllMine,
     RefreshAll,
@@ -903,6 +964,39 @@ pub struct AuditInspectorModal {
     pub scroll: u16,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct JoinHubForm {
+    pub url: TextInput,
+    pub name: TextInput,
+    pub token_file: TextInput,
+    /// Active input field: `0` = URL, `1` = Alias (optional), `2` = Token file (optional).
+    pub field: usize,
+    pub submitting: bool,
+    pub error: Option<String>,
+}
+
+impl JoinHubForm {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub const fn next_field(&mut self) {
+        self.field = (self.field + 1) % 3;
+    }
+
+    pub const fn prev_field(&mut self) {
+        self.field = (self.field + 2) % 3;
+    }
+
+    pub fn active_input_mut(&mut self) -> &mut TextInput {
+        match self.field {
+            0 => &mut self.url,
+            1 => &mut self.name,
+            _ => &mut self.token_file,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Modal {
     CommandPalette(CommandPaletteState),
@@ -913,6 +1007,8 @@ pub enum Modal {
     DisableDevice(DisableModal),
     ScreenshotSaved(ScreenshotModal),
     AuditInspector(AuditInspectorModal),
+    HubSwitcher { selected: usize },
+    JoinHub(JoinHubForm),
     Help { scroll: u16 },
 }
 
@@ -1050,7 +1146,9 @@ pub struct DataCache {
 /// Complete Elm application state (owned solely by the event-loop task).
 #[derive(Clone, Debug)]
 pub struct AppState {
+    pub hub_name: String,
     pub hub_url: String,
+    pub hub_profiles: Vec<HubChoice>,
     pub route: Route,
     pub theme_mode: ThemeMode,
     pub input_mode: InputMode,
@@ -1089,8 +1187,11 @@ impl AppState {
             },
             None => Route::Tab(initial_tab),
         };
+        let hub_profiles = hub_choices_from_config(&FarmConfig::default(), "local", &hub_url);
         Self {
+            hub_name: "local".to_string(),
             hub_url,
+            hub_profiles,
             route,
             theme_mode,
             input_mode: InputMode::Normal,
@@ -1113,6 +1214,21 @@ impl AppState {
             modal: None,
             toast: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_hub_name(mut self, name: impl Into<String>) -> Self {
+        self.hub_name = name.into();
+        for prof in &mut self.hub_profiles {
+            prof.active = prof.name.eq_ignore_ascii_case(&self.hub_name);
+        }
+        self
+    }
+
+    #[must_use]
+    pub fn with_hub_profiles(mut self, profiles: Vec<HubChoice>) -> Self {
+        self.hub_profiles = profiles;
+        self
     }
 
     pub const fn theme(&self) -> Theme {
@@ -1402,6 +1518,16 @@ impl AppState {
         }
 
         let mut actions = vec![
+            (
+                "Switch / manage hubs (H)",
+                "Switch active hub or manage saved profiles",
+                CommandTarget::HubSwitcher,
+            ),
+            (
+                "Join new hub...",
+                "Connect to and save a remote farm hub",
+                CommandTarget::JoinHub,
+            ),
             ("New Lease", "Allocate a device with options", CommandTarget::NewLease),
             (
                 "Release All My Leases",
@@ -1440,6 +1566,21 @@ impl AppState {
                     title: title.into(),
                     subtitle: sub.into(),
                     target,
+                    score,
+                });
+            }
+        }
+        for prof in &self.hub_profiles {
+            let title = format!("Hub: {} ({})", prof.name, prof.url);
+            let active_tag = if prof.active { " · active" } else { "" };
+            let subtitle = format!("{}{active_tag}", prof.auth);
+            let hay = format!("hub switch {} {} {}", prof.name, prof.url, prof.auth);
+            if let Some(score) = fuzzy_score(query, &hay) {
+                items.push(CommandItem {
+                    group: "Hubs",
+                    title,
+                    subtitle,
+                    target: CommandTarget::SwitchHub(prof.name.clone()),
                     score,
                 });
             }
@@ -1545,6 +1686,21 @@ pub enum Msg {
     SseLagged(u64),
     Api(Box<ApiResponse>),
     Local(LocalResponse),
+    HubSwitched {
+        name: String,
+        url: String,
+        profiles: Vec<HubChoice>,
+    },
+    HubProfilesUpdated {
+        profiles: Vec<HubChoice>,
+        toast: Option<String>,
+    },
+    JoinHubFailed(String),
+    AgentDrainDone {
+        id: String,
+        drained: bool,
+        result: Result<(), ApiError>,
+    },
     QuitSignal,
 }
 
@@ -1608,6 +1764,22 @@ pub enum Effect {
     ExportCsv {
         filename: String,
         content: String,
+    },
+    SwitchHub {
+        name: String,
+    },
+    JoinHub {
+        url: String,
+        name: Option<String>,
+        token_file: Option<String>,
+    },
+    RemoveHub {
+        name: String,
+    },
+    DrainAgent {
+        id: String,
+        drain: bool,
+        note: Option<String>,
     },
     Quit,
 }

@@ -14,7 +14,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 
 use crate::tui::metrics::{principal_label, truncate_str};
-use crate::tui::state::{AppState, InputMode, Route, SseStatus, Tab};
+use crate::tui::state::{AppState, InputMode, OverviewFocus, Route, SseStatus, Tab};
 use crate::tui::theme::{Theme, Tone};
 use crate::tui::widgets::spinner_frame;
 
@@ -78,7 +78,22 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, state: &AppState, now: i64, 
     let total_devices = state.data.devices.len();
     let active_leases = state.data.devices.iter().filter(|d| d.leased_by.is_some()).count();
 
-    let mut left = vec![Span::styled(" farm ", theme.chip_style(Tone::Accent))];
+    let mut left = if state.hub_name.is_empty() || bar_area.width < 50 {
+        vec![Span::styled(" farm ", theme.chip_style(Tone::Accent))]
+    } else {
+        let badge_tone = if state.hub_name.eq_ignore_ascii_case("local") {
+            Tone::Neutral
+        } else {
+            Tone::Success
+        };
+        vec![
+            Span::styled(" farm ", theme.chip_style(Tone::Accent)),
+            Span::styled(
+                format!("[{}]", truncate_str(&state.hub_name, 14)),
+                theme.chip_style(badge_tone),
+            ),
+        ]
+    };
     for tab in Tab::ALL {
         left.push(Span::raw(" "));
         let badge = match tab {
@@ -195,12 +210,27 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &AppState, theme: The
         &[("Enter", "apply"), ("Esc", "clear"), ("Ctrl+U", "erase")]
     } else {
         match &state.route {
+            Route::Tab(Tab::Overview) if matches!(state.overview.focus, OverviewFocus::Agents) && state.is_admin() => {
+                &[
+                    ("Tab", "pane"),
+                    ("Enter", "open"),
+                    ("D", "Drain/Undrain"),
+                    ("H", "hubs"),
+                    ("p", "platform"),
+                    ("A", "agent"),
+                    ("n", "lease"),
+                    ("Ctrl+K", "palette"),
+                    ("?", "help"),
+                    ("q", "quit"),
+                ]
+            }
             Route::Tab(Tab::Overview) => &[
                 ("Tab", "pane"),
                 ("Enter", "open"),
                 ("p", "platform"),
                 ("A", "agent"),
                 ("n", "lease"),
+                ("H", "hubs"),
                 ("r", "refresh"),
                 ("Ctrl+K", "palette"),
                 ("?", "help"),

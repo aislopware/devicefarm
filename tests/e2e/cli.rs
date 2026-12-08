@@ -284,3 +284,251 @@ async fn cli_local_daemon_serve_status_and_stop_in_temp_home() {
     let st_after: Value = serde_json::from_str(&out_after).unwrap();
     assert_eq!(st_after["running"], false);
 }
+
+async fn run_cli_with_xdg(
+    xdg_config: &std::path::Path,
+    farm_home: &std::path::Path,
+    args: &[&str],
+) -> (i32, String, String) {
+    let mut cmd = Command::new(BIN);
+    cmd.args(args)
+        .env_remove("FARM_HUB")
+        .env_remove("FARM_TOKEN")
+        .env_remove("FARM_PROFILE")
+        .env("XDG_CONFIG_HOME", xdg_config)
+        .env("FARM_HOME", farm_home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let out = cmd.output().await.expect("spawn farm binary");
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[tokio::test]
+async fn cli_multi_hub_join_use_leave_config_hub_admin_and_agent_join() {
+    let xdg = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let farm = TestFarm::start(vec![android_device("HUBCLI01", "Pixel 9", "15")]).await;
+
+    // 1. Backwards-compat: `farm hub --help` and `farm agent --help` still expose `--config`!
+    let (c_hh, out_hh, _) = run_cli_with_xdg(xdg.path(), home.path(), &["hub", "--help"]).await;
+    assert_eq!(c_hh, 0);
+    assert!(out_hh.contains("--config"));
+    let (c_ah, out_ah, _) = run_cli_with_xdg(xdg.path(), home.path(), &["agent", "--help"]).await;
+    assert_eq!(c_ah, 0);
+    assert!(out_ah.contains("--config"));
+
+    // 2. `farm join` verifies live TestFarm and saves profile with 0600 config.toml
+    let (c_join, out_join, err_join) = run_cli_with_xdg(
+        xdg.path(),
+        home.path(),
+        &[
+            "join",
+            &farm.base_url,
+            "--name",
+            "office",
+            "--token",
+            ADMIN_TOKEN,
+            "--label",
+            "Office Lab",
+            "--json",
+        ],
+    )
+    .await;
+    assert_eq!(c_join, 0, "farm join failed: {err_join}");
+    let joined: Value = serde_json::from_str(&out_join).unwrap();
+    assert_eq!(joined["name"], "office");
+    assert_eq!(joined["active"], true);
+    assert_eq!(joined["verified"], true);
+
+    // 3. `farm hub ls --json`, `farm hub ls --probe --json`, `farm hub current --json`
+    let (c_ls, out_ls, err_ls) = run_cli_with_xdg(xdg.path(), home.path(), &["hub", "ls", "--json"]).await;
+    assert_eq!(c_ls, 0, "hub ls failed: {err_ls}");
+    let ls_json: Value = serde_json::from_str(&out_ls).unwrap();
+    let rows = ls_json.as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["name"], "local");
+    assert_eq!(rows[1]["name"], "office");
+    assert_eq!(rows[1]["active"], true);
+
+    let (c_probe, out_probe, err_probe) =
+        run_cli_with_xdg(xdg.path(), home.path(), &["hub", "ls", "--probe", "--json"]).await;
+    assert_eq!(c_probe, 0, "hub ls --probe failed: {err_probe}");
+    let probe_json: Value = serde_json::from_str(&out_probe).unwrap();
+    let office_row = probe_json
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "office")
+        .unwrap();
+    assert_eq!(office_row["probe"]["reachable"], true);
+    assert_eq!(office_row["probe"]["agents"], 1);
+    assert_eq!(office_row["probe"]["devices"], 1);
+
+    let (c_curr, out_curr, _) = run_cli_with_xdg(xdg.path(), home.path(), &["hub", "current", "--json"]).await;
+    assert_eq!(c_curr, 0);
+    let curr: Value = serde_json::from_str(&out_curr).unwrap();
+    assert_eq!(curr["name"], "office");
+    assert_eq!(curr["use_local"], false);
+
+    // 4. `farm hub agents --json`, `farm hub drain`, `farm hub undrain` using saved active profile (no FARM_HUB env!)
+    let (c_ag, out_ag, err_ag) = run_cli_with_xdg(xdg.path(), home.path(), &["hub", "agents", "--json"]).await;
+    assert_eq!(c_ag, 0, "hub agents failed: {err_ag}");
+    let agents_json: Value = serde_json::from_str(&out_ag).unwrap();
+    assert_eq!(agents_json[0]["id"], "agent-1");
+    assert_eq!(agents_json[0]["drained"], false);
+
+    let (c_dr, out_dr, err_dr) = run_cli_with_xdg(
+        xdg.path(),
+        home.path(),
+        &["hub", "drain", "agent-1", "--note", "cable swap", "--json"],
+    )
+    .await;
+    assert_eq!(c_dr, 0, "hub drain failed: {err_dr}");
+    assert_eq!(serde_json::from_str::<Value>(&out_dr).unwrap()["drained"], true);
+
+    let (c_ag2, out_ag2, _) = run_cli_with_xdg(xdg.path(), home.path(), &["hub", "agents", "--json"]).await;
+    assert_eq!(c_ag2, 0);
+    let agents2: Value = serde_json::from_str(&out_ag2).unwrap();
+    assert_eq!(agents2[0]["drained"], true);
+    assert_eq!(agents2[0]["drain_note"], "cable swap");
+
+    let (c_un, out_un, err_un) =
+        run_cli_with_xdg(xdg.path(), home.path(), &["hub", "undrain", "agent-1", "--json"]).await;
+    assert_eq!(c_un, 0, "hub undrain failed: {err_un}");
+    assert_eq!(serde_json::from_str::<Value>(&out_un).unwrap()["drained"], false);
+
+    // 5. `farm config path|set|show|unset` — raw token is ALWAYS masked as "***"!
+    let (c_cp, out_cp, _) = run_cli_with_xdg(xdg.path(), home.path(), &["config", "path", "--json"]).await;
+    assert_eq!(c_cp, 0);
+    assert_eq!(serde_json::from_str::<Value>(&out_cp).unwrap()["exists"], true);
+
+    let (c_cs, _, err_cs) =
+        run_cli_with_xdg(xdg.path(), home.path(), &["config", "set", "theme", "dark", "--json"]).await;
+    assert_eq!(c_cs, 0, "config set failed: {err_cs}");
+
+    let (c_cr, _, err_cr) = run_cli_with_xdg(
+        xdg.path(),
+        home.path(),
+        &["config", "set", "refresh_secs", "3", "--json"],
+    )
+    .await;
+    assert_eq!(c_cr, 0, "config set refresh_secs failed: {err_cr}");
+
+    let (c_show, out_show, _) = run_cli_with_xdg(xdg.path(), home.path(), &["config", "show", "--json"]).await;
+    assert_eq!(c_show, 0);
+    assert!(
+        !out_show.contains(ADMIN_TOKEN),
+        "config show must NEVER print raw token"
+    );
+    let cfg_json: Value = serde_json::from_str(&out_show).unwrap();
+    assert_eq!(cfg_json["hubs"]["office"]["token"], "***");
+    assert_eq!(cfg_json["theme"], "dark");
+    assert_eq!(cfg_json["refresh_secs"], 3);
+
+    let (c_un_cfg, _, _) = run_cli_with_xdg(xdg.path(), home.path(), &["config", "unset", "theme", "--json"]).await;
+    assert_eq!(c_un_cfg, 0);
+
+    // 6. `farm use`, `farm leave` (keeps profile), `farm leave office --remove` (deletes profile)
+    let (c_use_loc, out_use_loc, _) = run_cli_with_xdg(xdg.path(), home.path(), &["use", "local", "--json"]).await;
+    assert_eq!(c_use_loc, 0);
+    assert_eq!(serde_json::from_str::<Value>(&out_use_loc).unwrap()["current"], "local");
+
+    let (c_use_off, _, _) = run_cli_with_xdg(xdg.path(), home.path(), &["use", "office", "--json"]).await;
+    assert_eq!(c_use_off, 0);
+
+    let (c_lv, out_lv, _) = run_cli_with_xdg(xdg.path(), home.path(), &["leave", "--json"]).await;
+    assert_eq!(c_lv, 0);
+    let lv: Value = serde_json::from_str(&out_lv).unwrap();
+    assert_eq!(lv["current"], "local");
+    assert_eq!(lv["removed"], false);
+
+    let (c_rm, out_rm, _) = run_cli_with_xdg(xdg.path(), home.path(), &["leave", "office", "--remove", "--json"]).await;
+    assert_eq!(c_rm, 0);
+    assert_eq!(serde_json::from_str::<Value>(&out_rm).unwrap()["removed"], "office");
+
+    // 7. `farm hub init` + `farm hub token create`
+    let init_path = work.path().join("hub.toml");
+    let init_path_str = init_path.display().to_string();
+    let (c_init, out_init, err_init) = run_cli_with_xdg(
+        xdg.path(),
+        home.path(),
+        &[
+            "hub",
+            "init",
+            "--output",
+            &init_path_str,
+            "--public-url",
+            "https://farm.example.ts.net",
+            "--tailnet-only",
+            "--agent-id",
+            "lab-mac",
+            "--json",
+        ],
+    )
+    .await;
+    assert_eq!(c_init, 0, "hub init failed: {err_init}");
+    let init_json: Value = serde_json::from_str(&out_init).unwrap();
+    let raw_agent_tok = init_json["agent_token"].as_str().unwrap();
+    let raw_hub_toml = std::fs::read_to_string(&init_path).unwrap();
+    assert!(!raw_hub_toml.contains(raw_agent_tok), "hub.toml must only store sha256");
+    let parsed_hub: farm::hub::HubConfig = toml::from_str(&raw_hub_toml).unwrap();
+    assert_eq!(parsed_hub.agents[0].id, "lab-mac");
+
+    let (c_tok, out_tok, err_tok) = run_cli_with_xdg(
+        xdg.path(),
+        home.path(),
+        &[
+            "hub",
+            "token",
+            "create",
+            "--name",
+            "ci-runner",
+            "--kind",
+            "ci",
+            "--max-leases",
+            "4",
+            "--json",
+        ],
+    )
+    .await;
+    assert_eq!(c_tok, 0, "hub token create failed: {err_tok}");
+    let tok_json: Value = serde_json::from_str(&out_tok).unwrap();
+    assert_eq!(tok_json["kind"], "ci");
+    assert!(tok_json["toml"].as_str().unwrap().contains("max_leases = 4"));
+
+    // 8. `farm agent join --dry-run --json` & `farm agent status --json`
+    let (c_aj, out_aj, err_aj) = run_cli_with_xdg(
+        xdg.path(),
+        home.path(),
+        &[
+            "agent",
+            "join",
+            "https://farm.example.ts.net",
+            "--id",
+            "lab-mac",
+            "--token-file",
+            "/tmp/agent-lab-mac.token",
+            "--dry-run",
+            "--json",
+        ],
+    )
+    .await;
+    assert_eq!(c_aj, 0, "agent join dry-run failed: {err_aj}");
+    let aj: Value = serde_json::from_str(&out_aj).unwrap();
+    assert_eq!(aj["dry_run"], true);
+    let parsed_agent: farm::agent::AgentConfig = toml::from_str(aj["toml"].as_str().unwrap()).unwrap();
+    assert_eq!(parsed_agent.hub, "wss://farm.example.ts.net");
+    assert_eq!(parsed_agent.id, "lab-mac");
+
+    let (c_as, out_as, err_as) = run_cli_with_xdg(xdg.path(), home.path(), &["agent", "status", "--json"]).await;
+    assert_eq!(c_as, 0, "agent status failed: {err_as}");
+    let as_json: Value = serde_json::from_str(&out_as).unwrap();
+    assert!(as_json.get("installed").is_some());
+    assert!(as_json.get("running").is_some());
+}

@@ -18,8 +18,8 @@ use crossterm::event::{Event, EventStream};
 use futures_util::StreamExt as _;
 use tokio::sync::mpsc;
 
-use crate::api::{FarmClient, load_config};
-use crate::tui::state::{AppState, Effect, Msg, Tab};
+use crate::api::{FarmClient, active_profile_name, load_config};
+use crate::tui::state::{AppState, Effect, Msg, Tab, hub_choices_from_config};
 use crate::tui::terminal::TerminalGuard;
 use crate::tui::theme::{ThemeMode, resolve_theme};
 use crate::tui::update::update;
@@ -77,10 +77,18 @@ pub struct TuiArgs {
     pub theme: Option<ThemeArg>,
 }
 
-/// Launch the interactive Ratatui TUI against `client`.
+/// Launch the interactive Ratatui TUI against `client` using the active configured profile name.
 ///
 /// Returns exit code `2` cleanly if stdin/stdout is not attached to an interactive TTY.
 pub async fn run(client: FarmClient, args: TuiArgs) -> anyhow::Result<ExitCode> {
+    let profile_name = active_profile_name(&load_config());
+    run_with_profile(client, profile_name, args).await
+}
+
+/// Launch the interactive Ratatui TUI against `client` with an explicit active hub `profile_name`.
+///
+/// Returns exit code `2` cleanly if stdin/stdout is not attached to an interactive TTY.
+pub async fn run_with_profile(client: FarmClient, profile_name: String, args: TuiArgs) -> anyhow::Result<ExitCode> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         let _ = io::stderr().write_all(b"farm tui requires an interactive terminal (TTY)\n");
         return Ok(ExitCode::from(2));
@@ -89,19 +97,19 @@ pub async fn run(client: FarmClient, args: TuiArgs) -> anyhow::Result<ExitCode> 
     let cfg = load_config();
     let refresh_secs = args.refresh.or(cfg.refresh_secs).unwrap_or(5).max(1);
     let theme_mode = resolve_theme(args.theme.map(ThemeMode::from), cfg.theme.as_deref(), false);
+    let hub_url = client.base_url().to_string();
+    let hub_profiles = hub_choices_from_config(&cfg, &profile_name, &hub_url);
 
     let mut guard = TerminalGuard::enter()?;
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let mut worker = Worker::new(client.clone(), tx);
+    let mut worker = Worker::new(client, tx);
     worker.start_sse();
 
-    let mut state = Box::new(AppState::new(
-        client.base_url().to_string(),
-        Tab::from(args.tab),
-        args.device,
-        refresh_secs,
-        theme_mode,
-    ));
+    let mut state = Box::new(
+        AppState::new(hub_url, Tab::from(args.tab), args.device, refresh_secs, theme_mode)
+            .with_hub_name(profile_name)
+            .with_hub_profiles(hub_profiles),
+    );
 
     let init_effects = update(&mut state, Msg::Init, now());
     for eff in init_effects {

@@ -2,7 +2,7 @@
 source: tests/fast/tui_render.rs
 expression: err_text
 ---
- farm  [1] Overview [2] Devices (3) [3] Leases (1) [4] Usage [5] Audit         ● LIVE Alice Example [Admin] UNREACHABLE
+ farm [local] [1] Overview [2] Devices (3) [3] Leases (1) [4] Usage [5] Audit  ● LIVE Alice Example [Admin] UNREACHABLE
  Hub unreachable (https://farm.example.com) — connection refused · press r to retry
  3 devices on 2 agents  · 1 queued
 ╭ In Use ──────────╮╭ Free Now ────────╮╭ Needs a Look ────╮╭ Leases (24h) ────╮╭ Device Time (24h)╮╭ Agents Online ───╮
@@ -37,4 +37,4 @@ expression: err_text
 │     └──────────────────────────────────────────────────────────────││                                                │
 │Jun 08                           Jun 12                       Jun 15││                                                │
 ╰────────────────────────────────────────────────────────────────────╯╰────────────────────────────────────────────────╯
-Tab pane  Enter open  p platform  A agent  n lease  r refresh  Ctrl+K palette  ? help  q quit
+Tab pane  Enter open  p platform  A agent  n lease  H hubs  r refresh  Ctrl+K palette  ? help  q quit

@@ -5,14 +5,18 @@
 
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 use futures_util::StreamExt as _;
 use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 
-use crate::api::{FarmClient, SseMessage};
-use crate::tui::state::{ApiResponse, Effect, LocalResponse, Msg, SseStatus};
+use crate::api::{
+    FarmClient, HubProfile, SseMessage, active_profile_name, derive_hub_name, load_config, normalize_hub_url,
+    resolve_target_with, save_config, validate_hub_name,
+};
+use crate::tui::state::{ApiResponse, Effect, HubChoice, LocalResponse, Msg, SseStatus, hub_choices_from_config};
 use crate::tui::terminal::copy_to_clipboard;
 
 const SSE_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
@@ -20,38 +24,37 @@ const SSE_BACKOFF_SECS: [u64; 5] = [1, 2, 5, 15, 30];
 
 /// Executes [`Effect`]s asynchronously against [`FarmClient`] and the local OS.
 pub struct Worker {
-    client: FarmClient,
+    client: Arc<RwLock<FarmClient>>,
     tx: mpsc::UnboundedSender<Msg>,
     lease_create_abort: Option<AbortHandle>,
-    sse_abort: Option<AbortHandle>,
+    sse_abort: Arc<Mutex<Option<AbortHandle>>>,
+    hub_op_abort: Option<AbortHandle>,
 }
 
 impl Worker {
-    pub const fn new(client: FarmClient, tx: mpsc::UnboundedSender<Msg>) -> Self {
+    pub fn new(client: FarmClient, tx: mpsc::UnboundedSender<Msg>) -> Self {
         Self {
-            client,
+            client: Arc::new(RwLock::new(client)),
             tx,
             lease_create_abort: None,
-            sse_abort: None,
+            sse_abort: Arc::new(Mutex::new(None)),
+            hub_op_abort: None,
         }
     }
 
-    /// Start the real-time SSE supervisor (`GET /v1/events`) with automatic backoff & polling fallback.
+    fn current_client(&self) -> FarmClient {
+        self.client.read().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Start (or restart) the real-time SSE supervisor (`GET /v1/events`) with automatic backoff & polling fallback.
     pub fn start_sse(&mut self) {
-        if let Some(prev) = self.sse_abort.take() {
-            prev.abort();
-        }
-        let client = self.client.clone();
-        let tx = self.tx.clone();
-        let handle = tokio::spawn(async move {
-            run_sse_supervisor(client, tx).await;
-        });
-        self.sse_abort = Some(handle.abort_handle());
+        let client = self.current_client();
+        restart_sse_supervisor(&self.sse_abort, client, self.tx.clone());
     }
 
     /// Dispatch one side effect without blocking the caller.
     pub fn dispatch(&mut self, effect: Effect) {
-        let client = self.client.clone();
+        let client = self.current_client();
         let tx = self.tx.clone();
         match effect {
             Effect::FetchWhoAmI(gen_id) => {
@@ -196,6 +199,61 @@ impl Worker {
                     let _ = tx.send(Msg::Local(LocalResponse::CsvExported(res)));
                 });
             }
+            Effect::SwitchHub { name } => {
+                if let Some(prev) = self.hub_op_abort.take() {
+                    prev.abort();
+                }
+                let client_lock = Arc::clone(&self.client);
+                let sse_abort = Arc::clone(&self.sse_abort);
+                let handle = tokio::spawn(async move {
+                    handle_switch_hub(&name, &client_lock, &sse_abort, &tx).await;
+                });
+                self.hub_op_abort = Some(handle.abort_handle());
+            }
+            Effect::JoinHub { url, name, token_file } => {
+                if let Some(prev) = self.hub_op_abort.take() {
+                    prev.abort();
+                }
+                let client_lock = Arc::clone(&self.client);
+                let sse_abort = Arc::clone(&self.sse_abort);
+                let handle = tokio::spawn(async move {
+                    handle_join_hub(
+                        &url,
+                        name.as_deref(),
+                        token_file.as_deref(),
+                        &client_lock,
+                        &sse_abort,
+                        &tx,
+                    )
+                    .await;
+                });
+                self.hub_op_abort = Some(handle.abort_handle());
+            }
+            Effect::RemoveHub { name } => {
+                if let Some(prev) = self.hub_op_abort.take() {
+                    prev.abort();
+                }
+                let client_lock = Arc::clone(&self.client);
+                let sse_abort = Arc::clone(&self.sse_abort);
+                let handle = tokio::spawn(async move {
+                    handle_remove_hub(&name, &client_lock, &sse_abort, &tx).await;
+                });
+                self.hub_op_abort = Some(handle.abort_handle());
+            }
+            Effect::DrainAgent { id, drain, note } => {
+                tokio::spawn(async move {
+                    let result = if drain {
+                        client.drain_agent(&id, note.as_deref()).await
+                    } else {
+                        client.undrain_agent(&id).await
+                    };
+                    let _ = tx.send(Msg::AgentDrainDone {
+                        id,
+                        drained: drain,
+                        result,
+                    });
+                });
+            }
             Effect::Quit => {}
         }
     }
@@ -203,13 +261,297 @@ impl Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        if let Some(h) = self.sse_abort.take() {
+        let prev_sse = {
+            let mut guard = self.sse_abort.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.take()
+        };
+        if let Some(h) = prev_sse {
             h.abort();
         }
         if let Some(h) = self.lease_create_abort.take() {
             h.abort();
         }
+        if let Some(h) = self.hub_op_abort.take() {
+            h.abort();
+        }
     }
+}
+
+fn read_client_url(client_lock: &RwLock<FarmClient>) -> String {
+    client_lock
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .base_url()
+        .to_string()
+}
+
+fn restart_sse_supervisor(sse_abort: &Mutex<Option<AbortHandle>>, client: FarmClient, tx: mpsc::UnboundedSender<Msg>) {
+    let handle = tokio::spawn(async move {
+        run_sse_supervisor(client, tx).await;
+    });
+    let prev = {
+        let mut guard = sse_abort.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.replace(handle.abort_handle())
+    };
+    if let Some(h) = prev {
+        h.abort();
+    }
+}
+
+fn swap_hub_live(
+    client_lock: &RwLock<FarmClient>,
+    sse_abort: &Mutex<Option<AbortHandle>>,
+    tx: &mpsc::UnboundedSender<Msg>,
+    new_client: FarmClient,
+) {
+    {
+        let mut guard = client_lock.write().unwrap_or_else(PoisonError::into_inner);
+        *guard = new_client.clone();
+    }
+    restart_sse_supervisor(sse_abort, new_client, tx.clone());
+}
+
+fn expand_token_file_path(raw: &str) -> PathBuf {
+    let cred = crate::util::credential_path(raw);
+    if let Some(rest) = cred.strip_prefix("~/")
+        && let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    PathBuf::from(cred)
+}
+
+async fn handle_switch_hub(
+    name: &str,
+    client_lock: &RwLock<FarmClient>,
+    sse_abort: &Mutex<Option<AbortHandle>>,
+    tx: &mpsc::UnboundedSender<Msg>,
+) {
+    match switch_hub_inner(name).await {
+        Ok((target_name, url, new_client, profiles)) => {
+            swap_hub_live(client_lock, sse_abort, tx, new_client);
+            let _ = tx.send(Msg::HubSwitched {
+                name: target_name,
+                url,
+                profiles,
+            });
+        }
+        Err(err) => {
+            let cfg = load_config();
+            let cur_url = read_client_url(client_lock);
+            let active = active_profile_name(&cfg);
+            let profiles = hub_choices_from_config(&cfg, &active, &cur_url);
+            let _ = tx.send(Msg::HubProfilesUpdated {
+                profiles,
+                toast: Some(format!("Switch hub failed: {err}")),
+            });
+        }
+    }
+}
+
+async fn switch_hub_inner(name: &str) -> Result<(String, String, FarmClient, Vec<HubChoice>), String> {
+    if name.eq_ignore_ascii_case("local") {
+        let (url, token) = crate::local::ensure_started(&crate::local::paths())
+            .await
+            .map_err(|e| format!("start local daemon: {e}"))?;
+        let new_client = FarmClient::new(url.clone(), Some(token)).map_err(|e| e.to_string())?;
+        let mut cfg = load_config();
+        cfg.current = Some("local".to_string());
+        save_config(&cfg).map_err(|e| format!("save config: {e}"))?;
+        let profiles = hub_choices_from_config(&cfg, "local", &url);
+        return Ok(("local".to_string(), url, new_client, profiles));
+    }
+
+    let mut cfg = load_config();
+    let cfg_clone = cfg.clone();
+    let profile_name = name.to_string();
+    let resolved = tokio::task::spawn_blocking(move || {
+        let local_dir = crate::util::local_state_dir();
+        resolve_target_with(
+            &cfg_clone,
+            None,
+            Some(&profile_name),
+            None,
+            false,
+            None,
+            None,
+            None,
+            local_dir.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| format!("resolve hub profile: {e}"))?
+    .map_err(|e| e.to_string())?;
+
+    let url = resolved
+        .url
+        .ok_or_else(|| format!("hub profile `{name}` has no URL configured"))?;
+    let new_client = FarmClient::new(url.clone(), resolved.token).map_err(|e| e.to_string())?;
+    cfg.current = Some(resolved.name.clone());
+    save_config(&cfg).map_err(|e| format!("save config: {e}"))?;
+    let profiles = hub_choices_from_config(&cfg, &resolved.name, &url);
+    Ok((resolved.name, url, new_client, profiles))
+}
+
+async fn handle_join_hub(
+    raw_url: &str,
+    raw_name: Option<&str>,
+    raw_token_file: Option<&str>,
+    client_lock: &RwLock<FarmClient>,
+    sse_abort: &Mutex<Option<AbortHandle>>,
+    tx: &mpsc::UnboundedSender<Msg>,
+) {
+    match join_hub_inner(raw_url, raw_name, raw_token_file).await {
+        Ok((alias, normalized_url, new_client, profiles)) => {
+            swap_hub_live(client_lock, sse_abort, tx, new_client);
+            let _ = tx.send(Msg::HubSwitched {
+                name: alias,
+                url: normalized_url,
+                profiles,
+            });
+        }
+        Err(err) => {
+            let _ = tx.send(Msg::JoinHubFailed(err));
+        }
+    }
+}
+
+async fn join_hub_inner(
+    raw_url: &str,
+    raw_name: Option<&str>,
+    raw_token_file: Option<&str>,
+) -> Result<(String, String, FarmClient, Vec<HubChoice>), String> {
+    let normalized_url = normalize_hub_url(raw_url).map_err(|e| e.to_string())?;
+    let alias = raw_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| derive_hub_name(&normalized_url), str::to_string);
+    validate_hub_name(&alias).map_err(|e| e.to_string())?;
+
+    let clean_token_file = raw_token_file
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let token = if let Some(ref tf) = clean_token_file {
+        let path = expand_token_file_path(tf);
+        let raw = tokio::fs::read_to_string(&path)
+            .await
+            .map_err(|e| format!("read token file `{}`: {e}", path.display()))?;
+        let trimmed = raw.trim().to_string();
+        if trimmed.is_empty() {
+            return Err(format!("token file `{}` is empty", path.display()));
+        }
+        Some(trimmed)
+    } else {
+        None
+    };
+
+    let new_client = FarmClient::new(normalized_url.clone(), token).map_err(|e| e.to_string())?;
+    let healthy = new_client
+        .healthz()
+        .await
+        .map_err(|e| format!("hub /healthz failed: {e}"))?;
+    if !healthy {
+        return Err("hub /healthz returned non-success status".to_string());
+    }
+    let _whoami = new_client
+        .whoami()
+        .await
+        .map_err(|e| format!("hub /v1/whoami failed: {e}"))?;
+
+    let mut cfg = load_config();
+    cfg.hubs.insert(
+        alias.clone(),
+        HubProfile {
+            url: normalized_url.clone(),
+            token: None,
+            token_file: clean_token_file,
+            token_command: None,
+            label: None,
+        },
+    );
+    cfg.current = Some(alias.clone());
+    save_config(&cfg).map_err(|e| format!("save config: {e}"))?;
+    let profiles = hub_choices_from_config(&cfg, &alias, &normalized_url);
+    Ok((alias, normalized_url, new_client, profiles))
+}
+
+async fn handle_remove_hub(
+    name: &str,
+    client_lock: &RwLock<FarmClient>,
+    sse_abort: &Mutex<Option<AbortHandle>>,
+    tx: &mpsc::UnboundedSender<Msg>,
+) {
+    if name.eq_ignore_ascii_case("local") {
+        let cfg = load_config();
+        let cur_url = read_client_url(client_lock);
+        let active = active_profile_name(&cfg);
+        let profiles = hub_choices_from_config(&cfg, &active, &cur_url);
+        let _ = tx.send(Msg::HubProfilesUpdated {
+            profiles,
+            toast: Some("Cannot remove built-in local hub".to_string()),
+        });
+        return;
+    }
+
+    let mut cfg = load_config();
+    let removed = cfg.hubs.remove(name).is_some();
+    let was_current = cfg.current.as_deref() == Some(name);
+    if was_current {
+        cfg.current = Some("local".to_string());
+    }
+    if let Err(e) = save_config(&cfg) {
+        let cur_url = read_client_url(client_lock);
+        let active = active_profile_name(&cfg);
+        let profiles = hub_choices_from_config(&cfg, &active, &cur_url);
+        let _ = tx.send(Msg::HubProfilesUpdated {
+            profiles,
+            toast: Some(format!("Remove hub failed: {e}")),
+        });
+        return;
+    }
+
+    if was_current {
+        match crate::local::ensure_started(&crate::local::paths()).await {
+            Ok((url, tok)) => match FarmClient::new(url.clone(), Some(tok)) {
+                Ok(new_client) => {
+                    let profiles = hub_choices_from_config(&cfg, "local", &url);
+                    swap_hub_live(client_lock, sse_abort, tx, new_client);
+                    let _ = tx.send(Msg::HubSwitched {
+                        name: "local".to_string(),
+                        url,
+                        profiles,
+                    });
+                }
+                Err(e) => {
+                    let profiles = hub_choices_from_config(&cfg, "local", "");
+                    let _ = tx.send(Msg::HubProfilesUpdated {
+                        profiles,
+                        toast: Some(format!("Removed hub {name}; local client failed: {e}")),
+                    });
+                }
+            },
+            Err(e) => {
+                let profiles = hub_choices_from_config(&cfg, "local", "");
+                let _ = tx.send(Msg::HubProfilesUpdated {
+                    profiles,
+                    toast: Some(format!("Removed hub {name}; switch to local failed: {e}")),
+                });
+            }
+        }
+        return;
+    }
+
+    let cur_url = read_client_url(client_lock);
+    let active = active_profile_name(&cfg);
+    let profiles = hub_choices_from_config(&cfg, &active, &cur_url);
+    let toast = if removed {
+        Some(format!("Removed hub {name}"))
+    } else {
+        Some(format!("Hub {name} not found in config"))
+    };
+    let _ = tx.send(Msg::HubProfilesUpdated { profiles, toast });
 }
 
 async fn run_sse_supervisor(client: FarmClient, tx: mpsc::UnboundedSender<Msg>) {

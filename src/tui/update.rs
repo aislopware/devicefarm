@@ -6,13 +6,13 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
 
 use crate::api::AuditFilter;
-use crate::proto::{DeviceKind, DeviceView, HubEvent, LeaseView, Platform};
+use crate::proto::{DeviceKind, DeviceView, HubEvent, LeaseView, Platform, QueueView};
 use crate::tui::metrics::{Range, TimeWindow, format_lease_exports, format_leases_csv, plural};
 use crate::tui::state::{
     ApiResponse, AppState, AuditInspectorModal, AuditSlot, CommandPaletteState, CommandTarget, DetailFocus,
-    DisableModal, Effect, InputMode, LeaseAccessModal, LeaseField, LeaseForm, LeaseFormFlags, LeasesSlot,
-    LeasesViewMode, LocalResponse, Modal, Msg, OverviewFocus, PendingRefreshes, ReleaseModal, RenewModal, Route,
-    ScreenshotModal, SseStatus, Tab, UsageFocus, UsageSlot, leases_filter, usage_filter,
+    DisableModal, Effect, HubChoice, InputMode, JoinHubForm, LeaseAccessModal, LeaseField, LeaseForm, LeaseFormFlags,
+    LeasesSlot, LeasesViewMode, LocalResponse, Modal, Msg, OverviewFocus, PendingRefreshes, ReleaseModal, RenewModal,
+    Route, ScreenshotModal, SseStatus, Tab, UsageFocus, UsageSlot, leases_filter, usage_filter,
 };
 use crate::tui::theme::Tone;
 use crate::tui::widgets::TextInput;
@@ -70,7 +70,137 @@ pub fn update(state: &mut AppState, msg: Msg, now: i64) -> Vec<Effect> {
             handle_local_response(state, resp, now);
             Vec::new()
         }
+        Msg::HubSwitched { name, url, profiles } => handle_hub_switched(state, name, url, profiles, now),
+        Msg::HubProfilesUpdated { profiles, toast } => {
+            state.dirty = true;
+            state.hub_profiles = profiles;
+            if let Some(Modal::HubSwitcher { selected }) = state.modal.as_deref_mut() {
+                *selected = (*selected).min(state.hub_profiles.len().saturating_sub(1));
+            }
+            if let Some(msg) = toast {
+                let lower = msg.to_ascii_lowercase();
+                let tone = if lower.contains("failed") || lower.contains("error") {
+                    Tone::Danger
+                } else if lower.contains("cannot") || lower.contains("not found") {
+                    Tone::Warning
+                } else {
+                    Tone::Success
+                };
+                state.set_toast(msg, tone, now);
+            }
+            Vec::new()
+        }
+        Msg::JoinHubFailed(err) => {
+            state.dirty = true;
+            if let Some(Modal::JoinHub(form)) = state.modal.as_deref_mut() {
+                form.submitting = false;
+                form.error = Some(err);
+            } else {
+                state.set_toast(format!("Join hub failed: {err}"), Tone::Danger, now);
+            }
+            Vec::new()
+        }
+        Msg::AgentDrainDone { id, drained, result } => {
+            state.dirty = true;
+            match result {
+                Ok(()) => {
+                    let verb = if drained { "Drained" } else { "Undrained" };
+                    state.set_toast(format!("{verb} agent {id}"), Tone::Success, now);
+                    vec![
+                        Effect::FetchStatus(state.data.status_slot.begin()),
+                        Effect::FetchQueue(state.data.queue_slot.begin()),
+                    ]
+                }
+                Err(e) => {
+                    let verb = if drained { "Drain" } else { "Undrain" };
+                    state.set_toast(format!("{verb} agent {id} failed: {e}"), Tone::Danger, now);
+                    Vec::new()
+                }
+            }
+        }
     }
+}
+
+fn handle_hub_switched(
+    state: &mut AppState,
+    name: String,
+    url: String,
+    profiles: Vec<HubChoice>,
+    now: i64,
+) -> Vec<Effect> {
+    state.dirty = true;
+    state.set_toast(format!("Switched hub -> {name}"), Tone::Success, now);
+    state.hub_name = name;
+    state.hub_url = url;
+    state.hub_profiles = profiles;
+    state.modal = None;
+    state.input_mode = InputMode::Normal;
+    state.sse = SseStatus::Connecting;
+    state.pending_sse = PendingRefreshes::default();
+    if let Route::DeviceDetail { return_to, .. } = state.route {
+        state.route = Route::Tab(return_to);
+    }
+
+    // Clear stale data from the previous hub and advance all fetch generations so
+    // any late responses from the old hub are unconditionally dropped.
+    state.data.whoami = None;
+    state.data.status = None;
+    state.data.queue = QueueView::default();
+    state.data.devices.clear();
+    state.data.leases_24h.clear();
+    state.data.leases_7d.clear();
+    state.data.leases_tab.clear();
+    state.data.usage_24h = None;
+    state.data.usage_24h_prev = None;
+    state.data.usage_7d = None;
+    state.data.usage_tab = None;
+    state.data.usage_tab_prev = None;
+    state.data.hub_error = None;
+
+    state.data.whoami_slot.invalidate();
+    state.data.status_slot.invalidate();
+    state.data.queue_slot.invalidate();
+    state.data.devices_slot.invalidate();
+    state.data.leases_24h_slot.invalidate();
+    state.data.leases_7d_slot.invalidate();
+    state.data.leases_tab_slot.invalidate();
+    state.data.usage_24h_slot.invalidate();
+    state.data.usage_24h_prev_slot.invalidate();
+    state.data.usage_7d_slot.invalidate();
+    state.data.usage_tab_slot.invalidate();
+    state.data.usage_tab_prev_slot.invalidate();
+    state.detail.leases_slot.invalidate();
+    state.detail.audit_slot.invalidate();
+    state.audit.slot.invalidate();
+
+    state.overview.agent = None;
+    state.overview.recent_selected = 0;
+    state.overview.agent_selected = 0;
+    state.overview.queue_selected = 0;
+    state.devices.agent = None;
+    state.devices.selected = 0;
+    state.detail.leases_30d.clear();
+    state.detail.audit_recent.clear();
+    state.detail.lease_selected = 0;
+    state.detail.activity_selected = 0;
+    state.detail.scroll_y = 0;
+    state.leases.pinned_lease = None;
+    state.leases.selected = 0;
+    state.leases.timeline_device = 0;
+    state.leases.timeline_lease = 0;
+    state.leases.timeline_scroll = 0;
+    state.usage.holder_selected = 0;
+    state.usage.device_selected = 0;
+    state.usage.scroll_y = 0;
+    state.audit.entries.clear();
+    state.audit.device_filter = None;
+    state.audit.lease_filter = None;
+    state.audit.selected = 0;
+    state.audit.has_more = false;
+    state.audit.loading_more = false;
+    state.audit.search_debounce_tick = None;
+
+    fetch_initial(state, now)
 }
 
 fn fetch_initial(state: &mut AppState, now: i64) -> Vec<Effect> {
@@ -127,10 +257,10 @@ fn handle_tick(state: &mut AppState, now: i64) -> Vec<Effect> {
 
     // Redraw every second for live countdowns or every tick while spinning.
     if state.any_in_flight()
-        || state
-            .modal
-            .as_deref()
-            .is_some_and(|m| matches!(m, Modal::NewLease(f) if f.submitting_since.is_some()))
+        || state.modal.as_deref().is_some_and(|m| {
+            matches!(m, Modal::NewLease(f) if f.submitting_since.is_some())
+                || matches!(m, Modal::JoinHub(f) if f.submitting)
+        })
         || state.tick.is_multiple_of(4)
     {
         state.dirty = true;
@@ -501,6 +631,11 @@ fn handle_key(state: &mut AppState, key: KeyEvent, now: i64) -> Vec<Effect> {
             state.modal = Some(Box::new(Modal::NewLease(Box::new(LeaseForm::for_device(None)))));
             return Vec::new();
         }
+        KeyCode::Char('H') => {
+            let selected = state.hub_profiles.iter().position(|p| p.active).unwrap_or(0);
+            state.modal = Some(Box::new(Modal::HubSwitcher { selected }));
+            return Vec::new();
+        }
         KeyCode::Char('1') => return switch_tab(state, Tab::Overview, now),
         KeyCode::Char('2') => return switch_tab(state, Tab::Devices, now),
         KeyCode::Char('3') => return switch_tab(state, Tab::Leases, now),
@@ -533,6 +668,10 @@ fn handle_paste(state: &mut AppState, text: &str) {
             }
             Modal::RenewLease(rm) => rm.minutes.insert_str(text),
             Modal::DisableDevice(dm) => dm.note.insert_str(text),
+            Modal::JoinHub(form) if !form.submitting => {
+                form.active_input_mut().insert_str(text);
+                form.error = None;
+            }
             _ => {}
         }
         return;
@@ -769,6 +908,28 @@ fn handle_overview_key(state: &mut AppState, key: KeyEvent, now: i64) -> Vec<Eff
             return Vec::new();
         }
         KeyCode::Char('a') => return switch_tab(state, Tab::Leases, now),
+        KeyCode::Char('D') if matches!(state.overview.focus, OverviewFocus::Agents) => {
+            if !state.is_admin() {
+                state.set_toast("Admin role required to drain/undrain agents", Tone::Warning, now);
+                return Vec::new();
+            }
+            let agents = state.all_agent_ids();
+            let idx = state.overview.agent_selected.min(agents.len().saturating_sub(1));
+            let Some(id) = agents.get(idx).cloned() else {
+                state.set_toast("No agent selected", Tone::Warning, now);
+                return Vec::new();
+            };
+            let currently_drained = state
+                .data
+                .status
+                .as_ref()
+                .and_then(|s| s.agents.iter().find(|a| a.id == id))
+                .is_some_and(|a| a.drained);
+            let drain = !currently_drained;
+            let verb = if drain { "Draining" } else { "Undraining" };
+            state.set_toast(format!("{verb} agent {id}…"), Tone::Accent, now);
+            return vec![Effect::DrainAgent { id, drain, note: None }];
+        }
         KeyCode::Enter => match state.overview.focus {
             OverviewFocus::RecentLeases => {
                 let target = state
@@ -1710,6 +1871,77 @@ fn handle_modal_key(state: &mut AppState, key: KeyEvent, now: i64) -> Vec<Effect
             }
             _ => {}
         },
+        Modal::HubSwitcher { selected } => match key.code {
+            KeyCode::Esc => keep = false,
+            KeyCode::Enter => {
+                let idx = (*selected).min(state.hub_profiles.len().saturating_sub(1));
+                if let Some(choice) = state.hub_profiles.get(idx).cloned() {
+                    keep = false;
+                    state.set_toast(format!("Switching hub -> {}…", choice.name), Tone::Accent, now);
+                    effects.push(Effect::SwitchHub { name: choice.name });
+                }
+            }
+            KeyCode::Char('a') => {
+                keep = false;
+                state.modal = Some(Box::new(Modal::JoinHub(JoinHubForm::new())));
+            }
+            KeyCode::Char('x') | KeyCode::Delete => {
+                let idx = (*selected).min(state.hub_profiles.len().saturating_sub(1));
+                if let Some(choice) = state.hub_profiles.get(idx).cloned() {
+                    if choice.is_local {
+                        state.set_toast("Cannot remove built-in local hub", Tone::Warning, now);
+                    } else {
+                        state.set_toast(format!("Removing hub {}…", choice.name), Tone::Warning, now);
+                        effects.push(Effect::RemoveHub { name: choice.name });
+                    }
+                }
+            }
+            _ => {
+                move_index(selected, state.hub_profiles.len(), key.code, key.modifiers);
+            }
+        },
+        Modal::JoinHub(form) => {
+            if form.submitting {
+                if matches!(key.code, KeyCode::Esc) {
+                    keep = false;
+                    let selected = state.hub_profiles.iter().position(|p| p.active).unwrap_or(0);
+                    state.modal = Some(Box::new(Modal::HubSwitcher { selected }));
+                }
+            } else {
+                match key.code {
+                    KeyCode::Esc => {
+                        keep = false;
+                        let selected = state.hub_profiles.iter().position(|p| p.active).unwrap_or(0);
+                        state.modal = Some(Box::new(Modal::HubSwitcher { selected }));
+                    }
+                    KeyCode::Tab | KeyCode::Down => form.next_field(),
+                    KeyCode::BackTab | KeyCode::Up => form.prev_field(),
+                    KeyCode::Enter => {
+                        let url = form.url.value().trim().to_string();
+                        if url.is_empty() {
+                            form.error = Some("Hub URL is required (e.g. https://farm.example.ts.net)".into());
+                        } else {
+                            let name = {
+                                let s = form.name.value().trim();
+                                (!s.is_empty()).then(|| s.to_string())
+                            };
+                            let token_file = {
+                                let s = form.token_file.value().trim();
+                                (!s.is_empty()).then(|| s.to_string())
+                            };
+                            form.error = None;
+                            form.submitting = true;
+                            effects.push(Effect::JoinHub { url, name, token_file });
+                        }
+                    }
+                    _ => {
+                        if apply_text_input_key(form.active_input_mut(), key) {
+                            form.error = None;
+                        }
+                    }
+                }
+            }
+        }
         Modal::Help { scroll } => match key.code {
             KeyCode::Esc | KeyCode::Char('?' | 'q') => keep = false,
             KeyCode::Char('j') | KeyCode::Down => *scroll = scroll.saturating_add(1),
@@ -1734,6 +1966,19 @@ fn execute_command_target(state: &mut AppState, target: CommandTarget, now: i64)
             state.devices.agent = Some(agent_id);
             state.devices.selected = 0;
             switch_tab(state, Tab::Devices, now)
+        }
+        CommandTarget::HubSwitcher => {
+            let selected = state.hub_profiles.iter().position(|p| p.active).unwrap_or(0);
+            state.modal = Some(Box::new(Modal::HubSwitcher { selected }));
+            Vec::new()
+        }
+        CommandTarget::JoinHub => {
+            state.modal = Some(Box::new(Modal::JoinHub(JoinHubForm::new())));
+            Vec::new()
+        }
+        CommandTarget::SwitchHub(name) => {
+            state.set_toast(format!("Switching hub -> {name}…"), Tone::Accent, now);
+            vec![Effect::SwitchHub { name }]
         }
         CommandTarget::NewLease => {
             state.modal = Some(Box::new(Modal::NewLease(Box::new(LeaseForm::for_device(None)))));

@@ -6,8 +6,10 @@
 //! (`127.0.0.1:<port>`) hosting both the hub and a local agent for USB Android/iOS devices,
 //! iOS simulators, and Android emulators — completely zero-config.
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -25,6 +27,8 @@ use crate::proto::Platform;
 
 const LAUNCHD_LABEL: &str = "io.aislopware.farm.local";
 const SYSTEMD_UNIT_NAME: &str = "farm-local.service";
+const AGENT_LAUNCHD_LABEL: &str = "io.aislopware.farm.agent";
+const AGENT_SYSTEMD_UNIT_NAME: &str = "farm-agent.service";
 
 /// All on-disk paths owned by the zero-config local embedded daemon.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -91,6 +95,21 @@ pub struct BaselineInfo {
     pub reason: Option<String>,
 }
 
+/// Status of the user-level host agent background service (LaunchAgent / systemd user unit).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentServiceStatus {
+    pub installed: bool,
+    pub running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+}
+
 /// Report returned by [`nuke`].
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct NukeReport {
@@ -136,14 +155,22 @@ pub fn is_running(paths: &LocalPaths) -> bool {
 }
 
 fn write_file_atomic(path: &Path, content: &str, secret: bool) -> Result<()> {
-    if let Some(parent) = path.parent() {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .map_or_else(|| "file".to_string(), |n| n.to_string_lossy().into_owned());
+    let tmp = path.with_file_name(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
     {
         use std::io::Write as _;
         let mut opts = std::fs::OpenOptions::new();
-        opts.create(true).write(true).truncate(true);
+        opts.create_new(true).write(true);
         #[cfg(unix)]
         if secret {
             use std::os::unix::fs::OpenOptionsExt as _;
@@ -156,7 +183,16 @@ fn write_file_atomic(path: &Path, content: &str, secret: bool) -> Result<()> {
             .with_context(|| format!("write {}", tmp.display()))?;
         f.sync_all().ok();
     }
-    std::fs::rename(&tmp, path).with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))?;
+    #[cfg(unix)]
+    if secret {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("chmod 0600 {}", tmp.display()))?;
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("rename {} -> {}", tmp.display(), path.display()));
+    }
     Ok(())
 }
 
@@ -922,4 +958,578 @@ pub async fn nuke(paths: &LocalPaths, delete_devices: bool, platform: Option<Pla
         removed_paths,
         notes,
     })
+}
+
+// ---------- host agent join/leave & hub config init helpers ----------
+
+fn toml_quote(s: &str) -> String {
+    toml::Value::String(s.to_string()).to_string()
+}
+
+fn toml_string_array(items: &[String]) -> String {
+    let vals = items.iter().map(|s| toml::Value::String(s.clone())).collect();
+    toml::Value::Array(vals).to_string()
+}
+
+fn normalize_agent_ws_base(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let converted = if let Some(rest) = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("HTTPS://"))
+    {
+        format!("wss://{rest}")
+    } else if let Some(rest) = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("HTTP://"))
+    {
+        format!("ws://{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix("WSS://") {
+        format!("wss://{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix("WS://") {
+        format!("ws://{rest}")
+    } else {
+        trimmed.to_string()
+    };
+    let base = converted
+        .strip_suffix("/agent/connect")
+        .or_else(|| converted.strip_suffix("/v1/agent/ws"))
+        .unwrap_or(&converted);
+    base.trim_end_matches('/').to_string()
+}
+
+fn sanitize_agent_filename(agent_id: &str) -> String {
+    let mut out = String::with_capacity(agent_id.len().min(64));
+    let mut last_dash = false;
+    for ch in agent_id.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            out.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash && !out.is_empty() {
+            out.push('-');
+            last_dash = true;
+        }
+        if out.len() >= 64 {
+            break;
+        }
+    }
+    let clean = out.trim_matches('-').to_string();
+    if clean.is_empty() { "default".to_string() } else { clean }
+}
+
+/// Path to `~/.config/farm/agent.toml` (respecting `XDG_CONFIG_HOME`).
+pub fn agent_config_path() -> Result<PathBuf> {
+    let dir = crate::util::config_dir()
+        .ok_or_else(|| anyhow!("cannot determine agent config path (HOME/XDG_CONFIG_HOME not set)"))?;
+    Ok(dir.join("agent.toml"))
+}
+
+/// Persist an agent bearer token to `~/.config/farm/tokens/agent-<sanitized>.token` with mode `0600`.
+pub fn write_agent_token_file(agent_id: &str, token: &str) -> Result<PathBuf> {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        bail!("agent token cannot be empty");
+    }
+    let dir = crate::util::config_dir()
+        .ok_or_else(|| anyhow!("cannot determine token directory (HOME/XDG_CONFIG_HOME not set)"))?
+        .join("tokens");
+    std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let path = dir.join(format!("agent-{}.token", sanitize_agent_filename(agent_id)));
+    write_file_atomic(&path, &format!("{trimmed}\n"), true)?;
+    Ok(path)
+}
+
+/// Render a clean `agent.toml` for connecting a device host to a remote hub.
+///
+/// Converts `https://` -> `wss://` and `http://` -> `ws://` (base WebSocket URL matching
+/// `AgentConfig::hub`, to which the agent appends `/agent/connect` and `/agent/stream/{id}`).
+/// Never embeds a plaintext token; configures `token_file` and/or `token_command`.
+#[allow(
+    clippy::fn_params_excessive_bools,
+    clippy::too_many_arguments,
+    reason = "explicit per-driver toggles and auth options for generated agent.toml"
+)]
+pub fn render_agent_config_toml(
+    hub_ws_url: &str,
+    agent_id: &str,
+    token_file: Option<&Path>,
+    token_command: Option<&[String]>,
+    enable_android: bool,
+    enable_android_emu: bool,
+    enable_ios: bool,
+    enable_ios_sim: bool,
+) -> String {
+    let ws_base = normalize_agent_ws_base(hub_ws_url);
+    let mut out = String::new();
+    let _ = writeln!(out, "# farm host agent configuration");
+    let _ = writeln!(out, "hub = {}", toml_quote(&ws_base));
+    let _ = writeln!(out, "id = {}", toml_quote(agent_id.trim()));
+    if let Some(tf) = token_file {
+        let _ = writeln!(out, "token_file = {}", toml_quote(&tf.display().to_string()));
+    }
+    if let Some(cmd) = token_command.filter(|c| !c.is_empty()) {
+        let _ = writeln!(out, "token_command = {}", toml_string_array(cmd));
+    }
+    if token_file.is_none() && token_command.is_none_or(<[String]>::is_empty) {
+        let _ = writeln!(
+            out,
+            "# Set either token_file or token_command (never embed plaintext tokens):"
+        );
+        let _ = writeln!(out, "# token_file = \"/path/to/agent.token\"");
+        let _ = writeln!(
+            out,
+            "# token_command = [\"security\", \"find-generic-password\", \"-s\", \"farm-agent\", \"-w\"]"
+        );
+    }
+
+    let _ = writeln!(out);
+    let _ = writeln!(out, "[android]");
+    let _ = writeln!(out, "enabled = {enable_android}");
+
+    let _ = writeln!(out);
+    let _ = writeln!(out, "[android_emu]");
+    let _ = writeln!(out, "enabled = {enable_android_emu}");
+
+    let _ = writeln!(out);
+    let _ = writeln!(out, "[ios]");
+    let _ = writeln!(out, "enabled = {enable_ios}");
+    let _ = writeln!(out, "real = {enable_ios}");
+    let _ = writeln!(out, "vphone = false");
+
+    let _ = writeln!(out);
+    let _ = writeln!(out, "[ios_sim]");
+    let _ = writeln!(out, "enabled = {enable_ios_sim}");
+    out
+}
+
+/// Render a macOS `launchd` LaunchAgent plist for a remote host agent (`farm agent --config ...`).
+pub fn render_agent_launchd_plist(exe: &Path, config: &Path, log: &Path) -> String {
+    let exe_str = xml_escape(&exe.display().to_string());
+    let cfg_str = xml_escape(&config.display().to_string());
+    let log_str = xml_escape(&log.display().to_string());
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
+         \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+         <plist version=\"1.0\">\n\
+         <dict>\n\
+         \t<key>Label</key>\n\
+         \t<string>{AGENT_LAUNCHD_LABEL}</string>\n\
+         \t<key>ProgramArguments</key>\n\
+         \t<array>\n\
+         \t\t<string>{exe_str}</string>\n\
+         \t\t<string>agent</string>\n\
+         \t\t<string>--config</string>\n\
+         \t\t<string>{cfg_str}</string>\n\
+         \t</array>\n\
+         \t<key>RunAtLoad</key>\n\
+         \t<true/>\n\
+         \t<key>KeepAlive</key>\n\
+         \t<true/>\n\
+         \t<key>StandardOutPath</key>\n\
+         \t<string>{log_str}</string>\n\
+         \t<key>StandardErrorPath</key>\n\
+         \t<string>{log_str}</string>\n\
+         </dict>\n\
+         </plist>\n"
+    )
+}
+
+/// Render a Linux `systemd --user` service unit for a remote host agent (`farm agent --config ...`).
+pub fn render_agent_systemd_unit(exe: &Path, config: &Path) -> String {
+    format!(
+        "[Unit]\n\
+         Description=farm remote device host agent\n\
+         After=network-online.target\n\
+         Wants=network-online.target\n\
+         \n\
+         [Service]\n\
+         Type=simple\n\
+         ExecStart=\"{}\" agent --config \"{}\"\n\
+         Restart=always\n\
+         RestartSec=3\n\
+         \n\
+         [Install]\n\
+         WantedBy=default.target\n",
+        exe.display(),
+        config.display()
+    )
+}
+
+fn agent_service_file_path() -> Result<PathBuf> {
+    if cfg!(target_os = "macos") {
+        let home = std::env::var("HOME")
+            .ok()
+            .filter(|h| !h.trim().is_empty())
+            .ok_or_else(|| anyhow!("HOME is not set"))?;
+        Ok(PathBuf::from(home)
+            .join("Library")
+            .join("LaunchAgents")
+            .join(format!("{AGENT_LAUNCHD_LABEL}.plist")))
+    } else {
+        let base = std::env::var("XDG_CONFIG_HOME")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var("HOME")
+                    .ok()
+                    .filter(|h| !h.trim().is_empty())
+                    .map(|h| PathBuf::from(h).join(".config"))
+            })
+            .ok_or_else(|| anyhow!("HOME/XDG_CONFIG_HOME is not set"))?;
+        Ok(base.join("systemd").join("user").join(AGENT_SYSTEMD_UNIT_NAME))
+    }
+}
+
+fn agent_log_path() -> PathBuf {
+    paths().root.join("agent.log")
+}
+
+/// Install a user LaunchAgent (macOS) or `systemd --user` unit (Linux) for the host agent.
+pub fn install_agent_service(config: &Path) -> Result<PathBuf> {
+    let exe = std::env::current_exe().context("resolve current executable")?;
+    let target = agent_service_file_path()?;
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+    }
+
+    let body = if cfg!(target_os = "macos") {
+        let log = agent_log_path();
+        if let Some(parent) = log.parent() {
+            std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+        }
+        render_agent_launchd_plist(&exe, config, &log)
+    } else {
+        render_agent_systemd_unit(&exe, config)
+    };
+    std::fs::write(&target, body).with_context(|| format!("write {}", target.display()))?;
+
+    if cfg!(target_os = "macos") {
+        let _ = std::process::Command::new("launchctl")
+            .args(["unload", &target.display().to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = std::process::Command::new("launchctl")
+            .args(["load", "-w", &target.display().to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    } else {
+        let _ = std::process::Command::new("systemctl")
+            .args(["--user", "daemon-reload"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = std::process::Command::new("systemctl")
+            .args(["--user", "enable", "--now", AGENT_SYSTEMD_UNIT_NAME])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    Ok(target)
+}
+
+/// Remove the user LaunchAgent (macOS) or `systemd --user` unit (Linux) for the host agent.
+pub fn uninstall_agent_service() -> Result<bool> {
+    let target = agent_service_file_path()?;
+    if !target.exists() {
+        return Ok(false);
+    }
+    if cfg!(target_os = "macos") {
+        let _ = std::process::Command::new("launchctl")
+            .args(["unload", "-w", &target.display().to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    } else {
+        let _ = std::process::Command::new("systemctl")
+            .args(["--user", "disable", "--now", AGENT_SYSTEMD_UNIT_NAME])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    std::fs::remove_file(&target).with_context(|| format!("remove {}", target.display()))?;
+    if !cfg!(target_os = "macos") {
+        let _ = std::process::Command::new("systemctl")
+            .args(["--user", "daemon-reload"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    Ok(true)
+}
+
+fn parse_launchctl_pid(stdout: &str) -> Option<u32> {
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("\"PID\"")
+            && let Some((_, val)) = rest.split_once('=')
+        {
+            let digits = val.trim().trim_end_matches(';').trim();
+            if let Ok(pid) = digits.parse::<u32>()
+                && pid > 0
+            {
+                return Some(pid);
+            }
+        }
+    }
+    None
+}
+
+/// Inspect the installation and running state of the user-level host agent service.
+pub fn agent_service_status() -> AgentServiceStatus {
+    let service_path = agent_service_file_path().ok();
+    let installed = service_path.as_ref().is_some_and(|p| p.exists());
+    let config_path = agent_config_path()
+        .ok()
+        .filter(|p| p.exists())
+        .map(|p| p.display().to_string());
+    let log_file = cfg!(target_os = "macos").then(|| agent_log_path().display().to_string());
+
+    let (running, pid) = if !installed {
+        (false, None)
+    } else if cfg!(target_os = "macos") {
+        let out = std::process::Command::new("launchctl")
+            .args(["list", AGENT_LAUNCHD_LABEL])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok();
+        match out {
+            Some(o) if o.status.success() => {
+                let p = parse_launchctl_pid(&String::from_utf8_lossy(&o.stdout));
+                (p.is_some(), p)
+            }
+            _ => (false, None),
+        }
+    } else {
+        let active = std::process::Command::new("systemctl")
+            .args(["--user", "is-active", AGENT_SYSTEMD_UNIT_NAME])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        let pid = if active {
+            std::process::Command::new("systemctl")
+                .args(["--user", "show", "-p", "MainPID", "--value", AGENT_SYSTEMD_UNIT_NAME])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .ok()
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                .filter(|p| *p > 0)
+        } else {
+            None
+        };
+        (active, pid)
+    };
+
+    AgentServiceStatus {
+        installed,
+        running,
+        service_path: service_path.map(|p| p.display().to_string()),
+        config_path,
+        log_file,
+        pid,
+    }
+}
+
+/// Render a documented starter `hub.toml` for `farm hub init`.
+pub fn render_hub_config_toml(
+    listen: &str,
+    db: &Path,
+    public_url: Option<&str>,
+    tailnet_only: bool,
+    admin_user: Option<&str>,
+    initial_agent_id: Option<&str>,
+    initial_agent_token_sha256: Option<&str>,
+) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "# farm hub configuration (generated by `farm hub init`)");
+    let _ = writeln!(out, "listen = {}", toml_quote(listen.trim()));
+    let _ = writeln!(out, "db = {}", toml_quote(&db.display().to_string()));
+    let _ = writeln!(out, "adb_port_base = 15001");
+    let _ = writeln!(out, "tailnet_only = {tailnet_only}");
+
+    if let Some(url) = public_url.map(str::trim).filter(|u| !u.is_empty()) {
+        let _ = writeln!(out, "public_url = {}", toml_quote(url));
+    } else {
+        let _ = writeln!(out, "# public_url = \"https://farm.example.com\"");
+    }
+    let _ = writeln!(out, "# proxy_listen = \"127.0.0.1:8781\"");
+
+    let _ = writeln!(out);
+    let _ = writeln!(out, "# Access control & lease defaults");
+    if let Some(admin) = admin_user.map(str::trim).filter(|u| !u.is_empty()) {
+        let _ = writeln!(out, "admins = [{}]", toml_quote(admin));
+    } else {
+        let _ = writeln!(out, "admins = [] # e.g. [\"alice@example.com\"]");
+    }
+    let _ = writeln!(out, "default_minutes = 60");
+    let _ = writeln!(out, "max_minutes_user = 480");
+    let _ = writeln!(out, "max_minutes_ci = 180");
+    let _ = writeln!(out, "max_leases_user = 2");
+    let _ = writeln!(out, "max_leases_ci = 10");
+    let _ = writeln!(out, "sticky_days = 14");
+
+    let _ = writeln!(out);
+    let _ = writeln!(out, "# Device host agents (hash tokens with `farm hash-token`)");
+    if let (Some(aid), Some(hash)) = (
+        initial_agent_id.map(str::trim).filter(|s| !s.is_empty()),
+        initial_agent_token_sha256.map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        let _ = writeln!(out, "[[agent]]");
+        let _ = writeln!(out, "id = {}", toml_quote(aid));
+        let _ = writeln!(out, "token_sha256 = {}", toml_quote(hash));
+    } else {
+        let _ = writeln!(out, "# [[agent]]");
+        let _ = writeln!(out, "# id = \"lab-host-1\"");
+        let _ = writeln!(out, "# token_sha256 = \"<sha256-hex-from-farm-hash-token>\"");
+    }
+
+    let _ = writeln!(out);
+    let _ = writeln!(out, "# API / CI bearer tokens (optional; Tailscale peers need none)");
+    let _ = writeln!(out, "# [[token]]");
+    let _ = writeln!(out, "# name = \"ci\"");
+    let _ = writeln!(out, "# sha256 = \"<sha256-hex-from-farm-hash-token>\"");
+    let _ = writeln!(out, "# admin = false");
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_agent_config_toml_parses_and_normalizes_urls() {
+        let tf = PathBuf::from("/tmp/agent-mac.token");
+        let rendered = render_agent_config_toml(
+            "https://farm.example.com/",
+            "mac-mini",
+            Some(&tf),
+            None,
+            true,
+            false,
+            true,
+            true,
+        );
+        assert!(!rendered.contains("\ntoken ="));
+        let parsed: AgentConfig = toml::from_str(&rendered).unwrap();
+        assert_eq!(parsed.hub, "wss://farm.example.com");
+        assert_eq!(parsed.id, "mac-mini");
+        assert_eq!(parsed.token, None);
+        assert_eq!(parsed.token_file.as_deref(), Some("/tmp/agent-mac.token"));
+        assert!(parsed.android.unwrap().enabled);
+        assert!(!parsed.android_emu.unwrap().enabled);
+        let ios = parsed.ios.unwrap();
+        assert!(ios.enabled);
+        assert!(!ios.vphone);
+        assert!(parsed.ios_sim.unwrap().enabled);
+
+        let cmd = vec![
+            "security".to_string(),
+            "find-generic-password".to_string(),
+            "-s".to_string(),
+            "farm-agent".to_string(),
+            "-w".to_string(),
+        ];
+        let rendered_http = render_agent_config_toml(
+            "http://10.0.0.5:8780/v1/agent/ws",
+            "linux-box",
+            None,
+            Some(&cmd),
+            true,
+            true,
+            false,
+            false,
+        );
+        let parsed_http: AgentConfig = toml::from_str(&rendered_http).unwrap();
+        assert_eq!(parsed_http.hub, "ws://10.0.0.5:8780");
+        assert_eq!(parsed_http.token_command, Some(cmd));
+        assert!(!parsed_http.ios.unwrap().enabled);
+
+        let rendered_conn = render_agent_config_toml(
+            "wss://hub.example.com/agent/connect/",
+            "host-2",
+            None,
+            None,
+            false,
+            false,
+            false,
+            false,
+        );
+        let parsed_conn: AgentConfig = toml::from_str(&rendered_conn).unwrap();
+        assert_eq!(parsed_conn.hub, "wss://hub.example.com");
+    }
+
+    #[test]
+    fn render_agent_service_templates_and_pid_parser() {
+        let plist = render_agent_launchd_plist(
+            Path::new("/usr/local/bin/farm"),
+            Path::new("/Users/test/.config/farm/agent.toml"),
+            Path::new("/Users/test/.farm/agent.log"),
+        );
+        assert!(plist.contains(AGENT_LAUNCHD_LABEL));
+        assert!(plist.contains("<string>agent</string>"));
+        assert!(plist.contains("<string>--config</string>"));
+        assert!(plist.contains("/Users/test/.config/farm/agent.toml"));
+
+        let unit = render_agent_systemd_unit(Path::new("/usr/local/bin/farm"), Path::new("/etc/farm/agent.toml"));
+        assert!(unit.contains("ExecStart=\"/usr/local/bin/farm\" agent --config \"/etc/farm/agent.toml\""));
+        assert!(unit.contains("Restart=always"));
+
+        assert_eq!(parse_launchctl_pid("{\n\t\"PID\" = 4219;\n};\n"), Some(4219));
+        assert_eq!(parse_launchctl_pid("{\n\t\"LastExitStatus\" = 0;\n};\n"), None);
+    }
+
+    #[test]
+    fn render_hub_config_toml_parses_as_hub_config() {
+        let minimal = render_hub_config_toml(
+            "0.0.0.0:8780",
+            Path::new("/var/lib/farm/farm.db"),
+            None,
+            true,
+            None,
+            None,
+            None,
+        );
+        let parsed_min: HubConfig = toml::from_str(&minimal).unwrap();
+        assert_eq!(parsed_min.listen, "0.0.0.0:8780");
+        assert_eq!(parsed_min.db, "/var/lib/farm/farm.db");
+        assert!(parsed_min.tailnet_only);
+        assert_eq!(parsed_min.admins, Vec::<String>::new());
+        assert_eq!(parsed_min.agents.len(), 0);
+
+        let full = render_hub_config_toml(
+            "127.0.0.1:8780",
+            Path::new("/tmp/farm.db"),
+            Some("https://farm.example.com"),
+            false,
+            Some("alice@example.com"),
+            Some("lab-host-1"),
+            Some("deadbeef"),
+        );
+        let parsed_full: HubConfig = toml::from_str(&full).unwrap();
+        assert_eq!(parsed_full.public_url.as_deref(), Some("https://farm.example.com"));
+        assert!(!parsed_full.tailnet_only);
+        assert_eq!(parsed_full.admins, vec!["alice@example.com"]);
+        assert_eq!(parsed_full.agents.len(), 1);
+        assert_eq!(parsed_full.agents[0].id, "lab-host-1");
+        assert_eq!(parsed_full.agents[0].token_sha256, "deadbeef");
+    }
+
+    #[test]
+    fn sanitize_agent_filename_is_safe() {
+        assert_eq!(sanitize_agent_filename("Mac Mini #1 / lab"), "mac-mini-1-lab");
+        assert_eq!(sanitize_agent_filename("../etc/passwd"), "etc-passwd");
+        assert_eq!(sanitize_agent_filename("///"), "default");
+    }
 }

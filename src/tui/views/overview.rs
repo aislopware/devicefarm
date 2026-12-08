@@ -158,6 +158,11 @@ fn render_kpis(frame: &mut Frame<'_>, area: Rect, state: &AppState, now: i64, th
 
     let all_agents = state.all_agent_ids();
     let online_agents = state.data.status.as_ref().map_or(0, |s| s.agents.len());
+    let drained_agents = state
+        .data
+        .status
+        .as_ref()
+        .map_or(0, |s| s.agents.iter().filter(|a| a.drained).count());
     let queue_len = state.data.status.as_ref().map_or(0, |s| s.queue);
     let agents_detail = state.data.status.as_ref().map_or_else(
         || "Waiting for hub…".into(),
@@ -167,7 +172,11 @@ fn render_kpis(frame: &mut Frame<'_>, area: Rect, state: &AppState, now: i64, th
                 Some(_) => "VL synced".into(),
                 None => "local audit".into(),
             };
-            format!("Q:{queue_len} · {vl}")
+            if drained_agents > 0 {
+                format!("{drained_agents} drained · Q:{queue_len} · {vl}")
+            } else {
+                format!("Q:{queue_len} · {vl}")
+            }
         },
     );
 
@@ -448,21 +457,44 @@ fn render_agents_panel(frame: &mut Frame<'_>, area: Rect, state: &AppState, them
                 .as_ref()
                 .and_then(|s| s.agents.iter().find(|a| a.id == *id));
             let count = state.data.devices.iter().filter(|d| d.agent == *id).count();
-            let (dot, tone, extra) = if let Some(a) = live {
+            let spans = if let Some(a) = live {
                 let ad = a
                     .agent_device_version
                     .as_deref()
                     .map_or_else(String::new, |v| format!(" · ad {v}"));
-                ("●", Tone::Success, format!("{} · {count} dev{ad}", a.hostname))
+                let dot_tone = if a.drained { Tone::Warning } else { Tone::Success };
+                let mut row = vec![
+                    Span::styled("●", theme.tone_style(dot_tone)),
+                    Span::raw(" "),
+                    Span::styled(id.as_str(), theme.bold()),
+                ];
+                if a.drained {
+                    row.push(Span::raw(" "));
+                    row.push(status_chip("DRAINED", Tone::Warning, theme));
+                    if let Some(note) = a.drain_note.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                        && inner.width >= 30
+                    {
+                        let max_note = usize::from(inner.width.saturating_sub(24)).clamp(8, 28);
+                        row.push(Span::styled(
+                            format!(" ({})", truncate_str(note, max_note)),
+                            theme.tone_style(Tone::Warning),
+                        ));
+                    }
+                }
+                row.push(Span::styled(
+                    format!("  {} · {count} dev{ad}", a.hostname),
+                    theme.muted_style(),
+                ));
+                row
             } else {
-                ("○", Tone::Danger, format!("offline · {count} dev"))
+                vec![
+                    Span::styled("○", theme.tone_style(Tone::Danger)),
+                    Span::raw(" "),
+                    Span::styled(id.as_str(), theme.bold()),
+                    Span::styled(format!("  offline · {count} dev"), theme.muted_style()),
+                ]
             };
-            ListItem::new(Line::from(vec![
-                Span::styled(dot, theme.tone_style(tone)),
-                Span::raw(" "),
-                Span::styled(id.as_str(), theme.bold()),
-                Span::styled(format!("  {extra}"), theme.muted_style()),
-            ]))
+            ListItem::new(Line::from(spans))
         })
         .collect();
     let mut ls = ListState::default().with_selected(Some(state.overview.agent_selected.min(items.len() - 1)));

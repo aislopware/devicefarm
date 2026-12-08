@@ -545,6 +545,10 @@ pub struct AgentStatus {
     pub agent_device_version: Option<String>,
     #[serde(default)]
     pub capabilities: DeviceCapabilities,
+    #[serde(default)]
+    pub drained: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drain_note: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

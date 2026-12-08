@@ -1,5 +1,5 @@
 //! Centered modal overlays: Command Palette, New Lease, Access/Handover, Renew, Release,
-//! Admin Disable/Enable, Screenshot Saved, Audit Detail Inspector, and Help.
+//! Admin Disable/Enable, Screenshot Saved, Audit Detail Inspector, Hub Switcher, Join Hub, and Help.
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect, Size};
@@ -9,8 +9,8 @@ use tui_scrollview::{ScrollView, ScrollViewState};
 
 use crate::tui::metrics::{fmt_date_time, fmt_duration, fmt_relative, format_lease_exports, mask_secret, truncate_str};
 use crate::tui::state::{
-    AppState, AuditInspectorModal, CommandPaletteState, DisableModal, LeaseAccessModal, LeaseField, LeaseForm,
-    LeaseFormFlags, Modal, ReleaseModal, RenewModal, ScreenshotModal,
+    AppState, AuditInspectorModal, CommandPaletteState, DisableModal, JoinHubForm, LeaseAccessModal, LeaseField,
+    LeaseForm, LeaseFormFlags, Modal, ReleaseModal, RenewModal, ScreenshotModal,
 };
 use crate::tui::theme::{Theme, Tone};
 use crate::tui::widgets::{centered_rect, spinner_frame};
@@ -28,6 +28,8 @@ pub fn render_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState, modal: 
         Modal::DisableDevice(dm) => render_disable(frame, area, dm, theme),
         Modal::ScreenshotSaved(shot) => render_screenshot(frame, area, shot, theme),
         Modal::AuditInspector(ai) => render_audit_inspector(frame, area, ai, now, theme),
+        Modal::HubSwitcher { selected } => render_hub_switcher(frame, area, state, *selected, theme),
+        Modal::JoinHub(form) => render_join_hub(frame, area, state, form, theme),
         Modal::Help { scroll } => render_help(frame, area, *scroll, theme),
     }
 }
@@ -75,8 +77,8 @@ fn render_command_palette(frame: &mut Frame<'_>, area: Rect, state: &AppState, c
             .map(|it| {
                 ListItem::new(Line::from(vec![
                     Span::styled(format!("[{:<7}] ", it.group), theme.muted_style()),
-                    Span::styled(truncate_str(&it.title, 26), theme.bold()),
-                    Span::styled(format!("  {}", truncate_str(&it.subtitle, 32)), theme.muted_style()),
+                    Span::styled(truncate_str(&it.title, 34), theme.bold()),
+                    Span::styled(format!("  {}", truncate_str(&it.subtitle, 28)), theme.muted_style()),
                 ]))
             })
             .collect();
@@ -570,6 +572,147 @@ fn render_audit_inspector(frame: &mut Frame<'_>, area: Rect, ai: &AuditInspector
     );
 }
 
+fn render_hub_switcher(frame: &mut Frame<'_>, area: Rect, state: &AppState, selected: usize, theme: Theme) {
+    let rect = centered_rect(area, 74, 62, 84, 20);
+    let title = format!("Hub Switcher · active: {}", truncate_str(&state.hub_name, 20));
+    let inner = modal_shell(frame, rect, &title, theme);
+    if inner.width < 10 || inner.height < 4 {
+        return;
+    }
+
+    let [hdr_area, list_area, foot_area] =
+        Layout::vertical([Constraint::Length(1), Constraint::Min(1), Constraint::Length(1)]).areas(inner);
+
+    let hdr = truncate_str(
+        &format!("Current: {} ({})", state.hub_name, state.hub_url),
+        usize::from(hdr_area.width),
+    );
+    frame.render_widget(Paragraph::new(Span::styled(hdr, theme.muted_style())), hdr_area);
+
+    if state.hub_profiles.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                "No hubs configured. Press 'a' to join a remote hub.",
+                theme.muted_style(),
+            )),
+            list_area,
+        );
+    } else {
+        let url_w = usize::from(list_area.width.saturating_sub(32)).clamp(8, 42);
+        let list_items: Vec<ListItem<'_>> = state
+            .hub_profiles
+            .iter()
+            .map(|hub| {
+                let (marker, marker_tone) = if hub.active {
+                    ("● ", Tone::Success)
+                } else {
+                    ("  ", Tone::Neutral)
+                };
+                let name_txt = truncate_str(&hub.name, 14);
+                let url_txt = truncate_str(&hub.url, url_w);
+                let auth_tone = if hub.is_local { Tone::Accent } else { Tone::Neutral };
+                ListItem::new(Line::from(vec![
+                    Span::styled(marker, theme.tone_style(marker_tone)),
+                    Span::styled(format!("{name_txt:<14} "), theme.bold()),
+                    Span::styled(url_txt, theme.text()),
+                    Span::raw("  "),
+                    Span::styled(
+                        format!("[{}]", truncate_str(&hub.auth, 12)),
+                        theme.tone_style(auth_tone),
+                    ),
+                ]))
+            })
+            .collect();
+        let sel = selected.min(list_items.len().saturating_sub(1));
+        let mut ls = ListState::default().with_selected(Some(sel));
+        let list = List::new(list_items)
+            .highlight_style(theme.highlight_row())
+            .highlight_symbol("▸ ");
+        frame.render_stateful_widget(list, list_area, &mut ls);
+    }
+
+    let foot = truncate_str(
+        "Enter switch · a join new · x/Del remove · j/k move · Esc close",
+        usize::from(foot_area.width),
+    );
+    frame.render_widget(Paragraph::new(Span::styled(foot, theme.key_hint())), foot_area);
+}
+
+fn render_join_hub(frame: &mut Frame<'_>, area: Rect, state: &AppState, form: &JoinHubForm, theme: Theme) {
+    let rect = centered_rect(area, 72, 56, 76, 15);
+    let inner = modal_shell(frame, rect, "Join Remote Hub", theme);
+    if inner.width < 10 || inner.height < 4 {
+        return;
+    }
+
+    if form.submitting {
+        let lines = vec![
+            Line::default(),
+            Line::from(vec![
+                Span::styled(
+                    format!("{} ", spinner_frame(state.tick)),
+                    theme.chip_style(Tone::Accent),
+                ),
+                Span::styled("Probing hub (/healthz & /v1/whoami)…", theme.bold()),
+            ]),
+            Line::default(),
+            Line::from(Span::styled(
+                truncate_str(form.url.value().trim(), usize::from(inner.width)),
+                theme.muted_style(),
+            )),
+            Line::default(),
+            Line::from(Span::styled("Press Esc to return to Hub Switcher.", theme.key_hint())),
+        ];
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
+        return;
+    }
+
+    let mut lines = vec![
+        Line::from(Span::styled(
+            "Connect to a remote farm hub and save it in ~/.config/farm/config.toml.",
+            theme.muted_style(),
+        )),
+        Line::default(),
+        form_row(
+            form.field == 0,
+            "Hub URL",
+            form.url
+                .display_line("https://farm.example.ts.net", form.field == 0, theme),
+            theme,
+        ),
+        form_row(
+            form.field == 1,
+            "Alias (opt)",
+            form.name
+                .display_line("(auto-derived from host)", form.field == 1, theme),
+            theme,
+        ),
+        form_row(
+            form.field == 2,
+            "Token file (opt)",
+            form.token_file
+                .display_line("(optional, omit for Tailscale)", form.field == 2, theme),
+            theme,
+        ),
+    ];
+
+    if let Some(err) = &form.error {
+        lines.push(Line::default());
+        lines.push(Line::from(Span::styled(
+            format!("Error: {err}"),
+            theme.chip_style(Tone::Danger),
+        )));
+    }
+
+    lines.push(Line::default());
+    lines.push(Line::from(Span::styled(
+        "Tab/Shift+Tab field · Enter connect & save · Esc back",
+        theme.key_hint(),
+    )));
+
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
+}
+
 fn render_help(frame: &mut Frame<'_>, area: Rect, scroll: u16, theme: Theme) {
     let rect = centered_rect(area, 76, 78, 82, 24);
     let inner = modal_shell(frame, rect, "Keybindings & Help", theme);
@@ -588,6 +731,7 @@ fn render_help(frame: &mut Frame<'_>, area: Rect, scroll: u16, theme: Theme) {
                     "Open Command Palette (jump to pages, devices, agents, actions)",
                 ),
                 ("n", "Open New Lease allocation dialog"),
+                ("H", "Open Hub Switcher (switch, join, or remove hubs)"),
                 ("r", "Force refresh active view"),
                 ("T", "Toggle Dark / Light theme"),
                 ("?", "Toggle this Help overlay"),
@@ -623,6 +767,7 @@ fn render_help(frame: &mut Frame<'_>, area: Rect, scroll: u16, theme: Theme) {
                 ("a", "Run `adb connect` for active Android lease"),
                 ("S", "Capture and save device screenshot"),
                 ("d", "Admin: Disable (with note) or Enable device"),
+                ("D", "Admin: Drain / Undrain selected agent (Overview Agents pane)"),
                 ("v / m / E", "Leases tab: Table/Gantt/Split · Mine/All · Export CSV"),
             ],
         ),

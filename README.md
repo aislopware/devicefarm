@@ -10,7 +10,7 @@ One native Rust binary (`farm`) for leasing, isolating, and driving Android and 
 - **All five device classes:** iOS Simulators (`simctl`, isolated sets + slim boot + APFS fast-copy seeds), Android Emulators (private ADB server + quickboot snapshots), physical USB Android phones, physical USB iOS devices (`devicectl`), and `vphone` virtual iPhones.
 - **Zero-config local mode to multi-machine fleet:** Run `farm` on one laptop with an auto-started local daemon, or deploy `farm hub` + outbound-only `farm agent` nodes across macOS and Linux hosts with Tailscale WhoIs or bearer tokens.
 - **Sticky & ephemeral lifecycles:** Sticky affinity returns the device you used last time (preserving app state while avoiding teammates' home devices), or pass `--ephemeral` / `--baseline` for clean-slate parallel CI and coding-agent runs.
-- **Native Ratatui TUI (`farm` / `farm tui`):** Live SSE-powered terminal dashboard for devices, leases, queue wait reasons, usage analytics, and audit logs — with interactive lease, renew, release, enable/disable, and screenshot actions.
+- **Native Ratatui TUI (`farm` / `farm tui`):** Live SSE-powered terminal dashboard for devices, leases, queue wait reasons, usage analytics, and audit logs — with interactive lease, renew, release, enable/disable, live multi-hub switcher (`H`), agent drain/undrain (`D`), and screenshot actions.
 - **Built for AI agents & CI:** `farm run -- <cmd>` (atomic lease + env injection + auto-renew + signal-safe release), `farm mcp` (stdio MCP server), guarded `farm simctl` / `farm adb` wrappers, structured `--json` output with semantic exit codes, and first-class [Onicode](docs/onicode-integration.md) integration.
 - **Full ADB & `agent-device` access:** Built-in `adbd` wire bridge (`adb connect`, Android Studio, Gradle, Maestro, scrcpy, `adb reverse`) plus a device-pinned `agent-device` HTTP proxy, scoped handover tokens, and optional live AVCC/MJPEG screen streaming + input.
 - **Auditable & observable:** Append-only SQLite audit log with optional at-least-once outbox shipping to VictoriaLogs.
@@ -68,21 +68,83 @@ farm setup
 farm mcp
 ```
 
-### Connecting to a remote hub
+### Multi-hub profiles, joining, and switching
 
 `farm` resolves the target hub in order:
 
-1. `--hub <url>` CLI flag
-2. `FARM_HUB` environment variable
-3. `~/.config/farm/config.toml` (`$XDG_CONFIG_HOME/farm/config.toml`)
-4. Auto-started local daemon (`~/.farm`, overridable via `FARM_HOME`)
+1. `--local` CLI flag (auto-started local embedded daemon under `~/.farm` / `$FARM_HOME`)
+2. `--hub <url>` CLI flag or `FARM_HUB` environment variable
+3. `--profile <name|local>` CLI flag or `FARM_PROFILE` environment variable
+4. `current` profile in `~/.config/farm/config.toml` (`$XDG_CONFIG_HOME/farm/config.toml`)
+5. Legacy top-level `hub` field in `~/.config/farm/config.toml`
+6. Fallback to the auto-started local embedded daemon
 
-```toml
-# ~/.config/farm/config.toml
-hub = "https://farm.example.ts.net"
+Manage remote hubs from the CLI or live inside the Ratatui TUI (`H` opens the Hub Switcher modal; `Ctrl+K` switches hubs from the command palette):
+
+```sh
+# Join a remote hub (verifies /healthz + /v1/whoami and saves profile with 0600 permissions)
+farm join https://farm.example.ts.net --name office
+farm join https://ci-farm.example.com --name ci --token-file ~/.config/farm/tokens/ci.token
+farm hub add https://staging.example.ts.net --name staging --no-use
+
+# Inspect, probe, switch, and leave hubs
+farm hubs --probe              # or: farm hub ls --probe
+farm hub current
+farm use office                # or: farm hub use local
+farm leave                     # switch back to local (keeps saved profile)
+farm leave office --remove     # delete saved profile
+
+# Safe config inspection & edits (plaintext tokens are always masked as "***")
+farm config show
+farm config path
+farm config set theme dark
+farm config set refresh_secs 3
 ```
 
-Authentication uses Tailscale LocalAPI WhoIs (zero-secret for tailnet users and tagged CI nodes) or `FARM_TOKEN` / `--token` bearer credentials.
+```toml
+# ~/.config/farm/config.toml (mode 0600)
+current = "office"
+theme = "dark"
+refresh_secs = 5
+
+[hubs.office]
+url = "https://farm.example.ts.net"
+label = "Office Lab"
+
+[hubs.ci]
+url = "https://ci-farm.example.com"
+token_command = ["security", "find-generic-password", "-s", "farm-ci", "-w"]
+```
+
+Authentication uses Tailscale LocalAPI WhoIs (zero-secret for tailnet users and tagged CI nodes) or bearer tokens via `--token`, `FARM_TOKEN`, `token_file`, or `token_command`.
+
+### Hosting a hub & joining device host agents
+
+```sh
+# 1. Generate a starter hub.toml (stores only SHA-256 hashes; prints initial agent token once)
+farm hub init --output hub.toml --public-url https://farm.example.ts.net --tailnet-only
+farm hub serve --config hub.toml     # backwards-compatible alias: farm hub --config hub.toml
+
+# 2. Mint additional hashed API or agent token snippets for hub.toml
+farm hub token create --name lab-mac --kind agent
+farm hub token create --name ci-runner --kind ci --max-leases 6
+
+# 3. Join a macOS or Linux device host to the hub (writes 0600 token file + agent.toml; optional service)
+printf '%s\n' "$AGENT_TOKEN" | farm agent join https://farm.example.ts.net --id lab-mac --token-stdin --install
+# Or via top-level shortcut:
+printf '%s\n' "$AGENT_TOKEN" | farm join https://farm.example.ts.net --as-agent --id lab-mac --token-stdin --install
+
+# 4. Inspect or remove the host agent service
+farm agent status
+farm agent leave               # uninstalls LaunchAgent / systemd user unit and removes agent.toml
+
+# 5. Admin maintenance: list agents and drain/undrain without interrupting active leases
+farm hub agents
+farm hub drain lab-mac --note "Xcode upgrade"
+farm hub undrain lab-mac
+```
+
+In the Ratatui TUI (`farm`), press **`H`** to open the Hub Switcher (switch profiles live without restarting, join a new hub with `a`, or remove a profile with `x`) and press **`D`** on the Overview Agents panel (admins only) to toggle drain/undrain on the selected host agent.
 
 ## Architecture
 
@@ -94,7 +156,7 @@ farm agent         Device host process (outbound-only WS to hub; no inbound port
 ```
 
 - **Security model:** Zero host shell access by default. Remote callers only reach their leased device through lease-gated ADB TCP bridges (`src/adb.rs`), RPC-pinned `agent-device` proxies (`src/hub/adpolicy.rs`), and optional single-lease handover tokens (`POST /v1/leases/{id}/handover`).
-- **Hub configuration:** Run `farm hub --config /etc/farm/hub.toml` (supports `tailnet_only`, `proxy_listen` with PROXY protocol v2 behind `tailscale serve`, SHA-256 hashed tokens, `${CREDENTIALS_DIRECTORY}` systemd secrets, optional `[victorialogs]` audit shipping, and optional `[releases]` download proxy).
+- **Hub configuration:** Run `farm hub init` to generate a starter config and `farm hub serve --config /etc/farm/hub.toml` (or `farm hub --config /etc/farm/hub.toml`) to run the server. Supports `tailnet_only`, `proxy_listen` with PROXY protocol v2 behind `tailscale serve`, SHA-256 hashed tokens, `${CREDENTIALS_DIRECTORY}` systemd secrets, agent maintenance drain/undrain (`POST /v1/agents/{id}/{drain,undrain}`), optional `[victorialogs]` audit shipping, and optional `[releases]` download proxy.
 - **Onicode integration:** See [docs/onicode-integration.md](docs/onicode-integration.md) for the full `FarmDeviceHost` specification (SSE events, unified `/v1/agent-device`, PNG screenshots, and `serve-sim`-compatible live AVCC/MJPEG + WebSocket input).
 
 ## Develop

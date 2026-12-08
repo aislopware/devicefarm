@@ -59,8 +59,9 @@ Follow Onicode's additive backwards-compatible host pattern (`packages/contracts
 | Scoped identity | `GET /v1/identity` | Returns `IdentityView`: `{ name, role, principal, display_name, admin, limits: { max_leases, default_minutes, max_minutes } }` |
 | Concrete devices | `GET /v1/devices` | Returns `DeviceView[]` with `driver` (`android-usb \| android-emulator \| ios-physical \| ios-simulator \| vphone`), `capabilities` (`{ adb, agent_device, stream, mjpeg, screenshot }`), `online`, `disabled`, `state`, and active lease fields |
 | Virtual catalog | `GET /v1/catalog` | Returns available virtual simulator/emulator models, OS runtimes, device classes, and agents (`SimlockDeviceHost`-compatible shape) |
-| Hub & agent status | `GET /v1/status` | Returns `version`, `agents[]` (with `agent_device_version`), `queue`, optional `victorialogs` |
-| Queue explainability | `GET /v1/queue` | Returns queued lease requests and per-agent refusal/wait reasons |
+| Hub & agent status | `GET /v1/status` | Returns `version`, `agents[]` (with `agent_device_version`, `drained`, and optional `drain_note`), `queue`, optional `victorialogs` |
+| Agent drain / undrain | `POST /v1/agents/{id}/drain`, `POST /v1/agents/{id}/undrain` | Admin-only (`403 ADMIN_ONLY`, blocks handover tokens, `404 AGENT_NOT_FOUND`, `204 No Content`). Optional `{"note": "..."}` on drain. Drained agents are skipped for new leases (surviving reconnects) while existing leases continue unaffected; undrain wakes queued waiters immediately |
+| Queue explainability | `GET /v1/queue` | Returns queued lease requests and per-device refusal/wait reasons (including `"agent '<id>' is drained"` when matching devices sit on a drained host) |
 | Real-time updates | `GET /v1/events` | `text/event-stream` (SSE) with 15s keep-alive and monotonic `id`; JSON events: `device_changed`, `lease_changed`, `agent_changed`, `queue_changed`, `audit_added`, plus `lagged`. Reconnect triggers a full active-state resync (no server-side `Last-Event-ID` replay) |
 
 `FarmDeviceHost` subscribes to `GET /v1/events` to push instant `DeviceService` PubSub updates and immediately prune closed/expired leases (`endsDevices: true`), falling back to 15s polling on transient disconnect.
@@ -115,5 +116,7 @@ Auth headers on `upstream()` forward the lease's `Authorization: Bearer <handove
    - Label shutdown action **"Return device to farm"** (with optional stop toggle for virtual devices).
    - Enable the Screenshot toolbar button (using `GET /v1/leases/{id}/screenshot?format=png`).
    - Display queue wait explanations from `GET /v1/queue` when a boot/lease is waiting for capacity.
-3. **Deprecation of `SimlockDeviceHost`:**
+3. **Multi-hub CLI & TUI management:**
+   - Users can configure and switch hubs with `farm join`, `farm use`, `farm leave`, `farm hub ls --probe`, `farm hub agents|drain|undrain`, `farm agent join|leave|status`, and `farm config show|set|unset` (or switch hubs live in `farm tui` via `H` and drain/undrain agents via `D`), sharing `~/.config/farm/config.toml` (`0600`) cleanly alongside Onicode's `farmDeviceHosts` settings.
+4. **Deprecation of `SimlockDeviceHost`:**
    - Because `farm` exposes `/v1/identity`, `/v1/catalog`, `/v1/status`, unified `/v1/agent-device`, `/v1/leases/{id}/renew`, `/v1/leases/{id}/stream`, and `/v1/leases/{id}/input`, existing `simlockDeviceHosts` entries can point at a `farm` hub immediately during migration and transition cleanly to `farmDeviceHosts`.

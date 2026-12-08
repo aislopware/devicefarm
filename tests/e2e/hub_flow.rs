@@ -526,3 +526,163 @@ async fn tui_worker_roundtrip_against_real_hub() {
     .unwrap();
     assert!(released);
 }
+
+#[tokio::test]
+async fn agent_drain_persists_across_ws_reconnect_and_undrain_wakes_waiter() {
+    let farm = TestFarm::start(vec![android_device("DRNE2E1", "Pixel 9", "15")]).await;
+    let admin = farm.client(Some(ADMIN_TOKEN));
+    let ci = farm.client(Some(CI_TOKEN));
+
+    // Existing lease created before drain stays active after drain.
+    let active = ci
+        .create_lease(
+            &LeaseRequest {
+                platform: Some("android".into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Admin drains agent-1 via typed FarmClient.
+    admin.drain_agent("agent-1", Some("USB hub swap")).await.unwrap();
+    let st = admin.status().await.unwrap();
+    let a1 = st.agents.iter().find(|a| a.id == "agent-1").unwrap();
+    assert!(a1.drained);
+    assert_eq!(a1.drain_note.as_deref(), Some("USB hub swap"));
+
+    // Existing lease can still be renewed and cleanly released.
+    let _ = ci.renew_lease(&active.id, Some(20)).await.unwrap();
+    ci.release_lease(&active.id, false).await.unwrap();
+
+    // Disconnect and reconnect agent-1 over a real WebSocket; drain state MUST persist!
+    farm.stop_agent();
+    let mut ev_rx = farm.hub.events.subscribe();
+    let _ = tokio::time::timeout(Duration::from_secs(3), async {
+        while farm.hub.agents.lock().await.contains_key("agent-1") {
+            let _ = ev_rx.recv().await;
+        }
+    })
+    .await;
+
+    let mut ws_req = format!("{}/agent/connect", farm.ws_base_url)
+        .into_client_request()
+        .unwrap();
+    ws_req.headers_mut().insert(
+        reqwest::header::AUTHORIZATION,
+        format!("Bearer {}", crate::common::AGENT_TOKEN).parse().unwrap(),
+    );
+    let (ws, _) = tokio_tungstenite::connect_async(ws_req).await.unwrap();
+    let (mut ws_tx, mut ws_rx) = ws.split();
+    let hello = farm::proto::AgentMsg::Hello {
+        agent_id: "agent-1".into(),
+        hostname: "reconnected.local".into(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        agent_device_version: Some("0.14.0".into()),
+        capabilities: farm::proto::DeviceCapabilities {
+            adb: true,
+            screenshot: true,
+            ..Default::default()
+        },
+        catalog: Vec::new(),
+    };
+    ws_tx
+        .send(WsMsg::Text(serde_json::to_string(&hello).unwrap().into()))
+        .await
+        .unwrap();
+    let inv = farm::proto::AgentMsg::Inventory {
+        devices: vec![android_device("DRNE2E1", "Pixel 9", "15")],
+        catalog: Vec::new(),
+    };
+    ws_tx
+        .send(WsMsg::Text(serde_json::to_string(&inv).unwrap().into()))
+        .await
+        .unwrap();
+
+    let reconnected_agent = tokio::spawn(async move {
+        while let Some(Ok(msg)) = ws_rx.next().await {
+            match msg {
+                WsMsg::Ping(p) => {
+                    let _ = ws_tx.send(WsMsg::Pong(p)).await;
+                }
+                WsMsg::Text(txt) => {
+                    if let Ok(farm::proto::HubMsg::LeaseStart { lease_id, .. }) = serde_json::from_str(&txt) {
+                        let ready = farm::proto::AgentMsg::LeaseReady {
+                            lease_id,
+                            ok: true,
+                            error: None,
+                            agent_device_token: None,
+                        };
+                        let _ = ws_tx
+                            .send(WsMsg::Text(serde_json::to_string(&ready).unwrap().into()))
+                            .await;
+                    }
+                }
+                WsMsg::Close(_) => break,
+                _ => {}
+            }
+        }
+    });
+
+    // Wait for reconnected Hello + Inventory to register agent-1 and bring android-DRNE2E1 online.
+    for _ in 0..50 {
+        let st_check = admin.status().await.unwrap();
+        let devs = admin.devices().await.unwrap();
+        if st_check
+            .agents
+            .iter()
+            .any(|a| a.id == "agent-1" && a.hostname == "reconnected.local")
+            && devs.iter().any(|d| d.info.id == "android-DRNE2E1" && d.online)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let st_after = admin.status().await.unwrap();
+    let a1_after = st_after.agents.iter().find(|a| a.id == "agent-1").unwrap();
+    assert!(a1_after.drained, "drain state must survive agent reconnect");
+    assert_eq!(a1_after.drain_note.as_deref(), Some("USB hub swap"));
+
+    // Queue a waiter targeting android-DRNE2E1; verify /v1/queue reports drained agent; undrain wakes it!
+    let ci_wait = ci.clone();
+    let waiter = tokio::spawn(async move {
+        ci_wait
+            .create_lease(
+                &LeaseRequest {
+                    device: Some("android-DRNE2E1".into()),
+                    wait: Some(15),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+    });
+    for _ in 0..50 {
+        if farm.hub.queue_len().await > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let q = admin.queue().await.unwrap();
+    assert_eq!(q.waiting.len(), 1);
+    assert!(
+        q.waiting[0]
+            .reasons
+            .iter()
+            .any(|r| r.contains("agent 'agent-1' is drained")),
+        "expected drained reason in {:?}",
+        q.waiting[0].reasons
+    );
+
+    admin.undrain_agent("agent-1").await.unwrap();
+    let woken = tokio::time::timeout(Duration::from_secs(5), waiter)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(woken.device_id, "android-DRNE2E1");
+    ci.release_lease(&woken.id, false).await.unwrap();
+    reconnected_agent.abort();
+}

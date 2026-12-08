@@ -750,3 +750,270 @@ async fn release_by_run_tombstone_and_idempotency_key() {
     assert_eq!(tomb.status(), StatusCode::CONFLICT);
     assert_eq!(body_json(tomb).await["code"], "LEASE_ENDED");
 }
+
+#[tokio::test]
+async fn agent_drain_undrain_authz_status_queue_and_allocator() {
+    let (hub, _) = in_memory_hub(test_hub_config(":memory:".into()), BASE_TS).await;
+    let rx1 = register_fake_agent(
+        &hub,
+        "agent-1",
+        vec![android_device("DRN01", "Pixel 9", "15")],
+        Vec::new(),
+        DeviceCapabilities {
+            adb: true,
+            screenshot: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    let rx2 = register_fake_agent(
+        &hub,
+        "agent-2",
+        vec![android_device("DRN02", "Pixel 8", "14")],
+        Vec::new(),
+        DeviceCapabilities {
+            adb: true,
+            screenshot: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    let _a1 = spawn_auto_ready_agent(hub.clone(), rx1, None);
+    let _a2 = spawn_auto_ready_agent(hub.clone(), rx2, None);
+    let app = api::router(hub.clone());
+
+    // 1. Non-admin -> 403 ADMIN_ONLY on drain & undrain
+    let non_admin = app
+        .clone()
+        .oneshot(with_bearer(
+            make_json_req(
+                Method::POST,
+                "/v1/agents/agent-1/drain",
+                loopback_peer(),
+                false,
+                &json!({ "note": "maint" }),
+            ),
+            USER_TOKEN,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(non_admin.status(), StatusCode::FORBIDDEN);
+    assert_eq!(body_json(non_admin).await["code"], "ADMIN_ONLY");
+
+    // 2. Unknown agent -> 404 AGENT_NOT_FOUND
+    let missing = app
+        .clone()
+        .oneshot(with_bearer(
+            make_req(Method::POST, "/v1/agents/ghost/drain", loopback_peer(), false),
+            ADMIN_TOKEN,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    assert_eq!(body_json(missing).await["code"], "AGENT_NOT_FOUND");
+
+    // 3. Acquire a lease on agent-1, mint a handover token, verify handover is blocked (403 HANDOVER_RESTRICTED)
+    let lease_resp = app
+        .clone()
+        .oneshot(with_bearer(
+            make_json_req(
+                Method::POST,
+                "/v1/leases",
+                loopback_peer(),
+                false,
+                &json!({ "device": "android-DRN01" }),
+            ),
+            ADMIN_TOKEN,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(lease_resp.status(), StatusCode::OK);
+    let lease_id = body_json(lease_resp).await["id"].as_str().unwrap().to_string();
+
+    let ho_resp = app
+        .clone()
+        .oneshot(with_bearer(
+            make_json_req(
+                Method::POST,
+                &format!("/v1/leases/{lease_id}/handover"),
+                loopback_peer(),
+                false,
+                &json!({ "minutes": 10 }),
+            ),
+            ADMIN_TOKEN,
+        ))
+        .await
+        .unwrap();
+    let ho_tok = body_json(ho_resp).await["token"].as_str().unwrap().to_string();
+
+    let ho_drain = app
+        .clone()
+        .oneshot(with_bearer(
+            make_req(Method::POST, "/v1/agents/agent-1/drain", loopback_peer(), false),
+            &ho_tok,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(ho_drain.status(), StatusCode::FORBIDDEN);
+    assert_eq!(body_json(ho_drain).await["code"], "HANDOVER_RESTRICTED");
+
+    // 4. Admin drains agent-1 -> 204 No Content; status reports drained + note; active lease continues!
+    let drain_ok = app
+        .clone()
+        .oneshot(with_bearer(
+            make_json_req(
+                Method::POST,
+                "/v1/agents/agent-1/drain",
+                loopback_peer(),
+                false,
+                &json!({ "note": "Xcode update" }),
+            ),
+            ADMIN_TOKEN,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(drain_ok.status(), StatusCode::NO_CONTENT);
+
+    let st = body_json(
+        app.clone()
+            .oneshot(with_bearer(
+                make_req(Method::GET, "/v1/status", loopback_peer(), false),
+                ADMIN_TOKEN,
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let a1 = st["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == "agent-1")
+        .unwrap();
+    assert_eq!(a1["drained"], true);
+    assert_eq!(a1["drain_note"], "Xcode update");
+
+    // Active lease is still active and renewable
+    let renew_resp = app
+        .clone()
+        .oneshot(with_bearer(
+            make_json_req(
+                Method::POST,
+                &format!("/v1/leases/{lease_id}/renew"),
+                loopback_peer(),
+                false,
+                &json!({ "minutes": 30 }),
+            ),
+            ADMIN_TOKEN,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(renew_resp.status(), StatusCode::OK);
+
+    // Release active lease on agent-1; new lease targeting android-DRN01 is refused (503 NONE_FREE)
+    let rel = app
+        .clone()
+        .oneshot(with_bearer(
+            make_req(
+                Method::DELETE,
+                &format!("/v1/leases/{lease_id}"),
+                loopback_peer(),
+                false,
+            ),
+            ADMIN_TOKEN,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rel.status(), StatusCode::OK);
+
+    let skipped = app
+        .clone()
+        .oneshot(with_bearer(
+            make_json_req(
+                Method::POST,
+                "/v1/leases",
+                loopback_peer(),
+                false,
+                &json!({ "device": "android-DRN01" }),
+            ),
+            CI_TOKEN,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(skipped.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    // Unconstrained lease skips drained agent-1 and allocates agent-2's device
+    let routed = app
+        .clone()
+        .oneshot(with_bearer(
+            make_json_req(
+                Method::POST,
+                "/v1/leases",
+                loopback_peer(),
+                false,
+                &json!({ "platform": "android" }),
+            ),
+            CI_TOKEN,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(routed.status(), StatusCode::OK);
+    assert_eq!(body_json(routed).await["device_id"], "android-DRN02");
+
+    // 5. Queue waiter targeting android-DRN01 -> /v1/queue explains "agent 'agent-1' is drained"
+    let hub_q = hub.clone();
+    let waiter = tokio::spawn(async move {
+        let p = crate::common::test_principal("token:ci", farm::hub::identity::Kind::Token, false);
+        hub_q
+            .allocate(
+                &p,
+                farm::proto::LeaseRequest {
+                    device: Some("android-DRN01".into()),
+                    wait: Some(15),
+                    ..Default::default()
+                },
+            )
+            .await
+    });
+    for _ in 0..32 {
+        if hub.queue_len().await == 1 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    let q_json = body_json(
+        app.clone()
+            .oneshot(with_bearer(
+                make_req(Method::GET, "/v1/queue", loopback_peer(), false),
+                ADMIN_TOKEN,
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let reasons = q_json["waiting"][0]["reasons"].as_array().unwrap();
+    assert!(
+        reasons
+            .iter()
+            .any(|r| r.as_str().unwrap().contains("agent 'agent-1' is drained")),
+        "expected drained reason, got {reasons:?}"
+    );
+
+    // 6. Undrain agent-1 -> 204 No Content and wakes queued waiter immediately!
+    let undrain_ok = app
+        .oneshot(with_bearer(
+            make_req(Method::POST, "/v1/agents/agent-1/undrain", loopback_peer(), false),
+            ADMIN_TOKEN,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(undrain_ok.status(), StatusCode::NO_CONTENT);
+
+    let allocated = tokio::time::timeout(std::time::Duration::from_secs(3), waiter)
+        .await
+        .unwrap()
+        .unwrap()
+        .ok()
+        .unwrap();
+    assert_eq!(allocated.device_id, "android-DRN01");
+}

@@ -8,7 +8,12 @@ use rstest::rstest;
 use serde_json::{Value, json};
 
 use farm::adb;
-use farm::api::ApiError as ClientApiError;
+use farm::agent::AgentConfig;
+use farm::api::{
+    ApiError as ClientApiError, FarmConfig, HubProfile, HubSource, active_profile_name, derive_hub_name,
+    load_config_from, masked_config_json, normalize_hub_url, resolve_target_with, run_token_command, save_config_to,
+    validate_hub_name,
+};
 use farm::client::{lease_env_map, parse_range_secs, resolve_requester, resolve_run_id};
 use farm::hub::adpolicy::{Pin, pin_rpc};
 use farm::hub::alloc::{Affinity, choose, os_matches, validate_lease_id};
@@ -17,7 +22,10 @@ use farm::hub::proxyproto::{self, Header};
 use farm::hub::releases;
 use farm::hub::stats::{self, Span};
 use farm::hub::streams::{encode_avcc_end_frame, image_response, rewrite_preflight_upload_url};
-use farm::hub::{LeaseRow, adb_principal, may_use, tailnet_or_local, vlogs};
+use farm::hub::{HubConfig, LeaseRow, adb_principal, may_use, tailnet_or_local, vlogs};
+use farm::local::{
+    render_agent_config_toml, render_agent_launchd_plist, render_agent_systemd_unit, render_hub_config_toml,
+};
 use farm::proto::{Access, AuditEntry, DeviceView, LeaseView, Platform};
 use farm::util::{
     Clock, FakeClock, SystemClock, credential_path, fmt_rfc3339, fmt_ts, glob_match, hex_encode, is_loopback_url,
@@ -814,4 +822,327 @@ fn client_pure_helpers() {
 fn fake_clock_arc_dyn() {
     let c: Arc<dyn Clock> = Arc::new(FakeClock::new(42));
     assert_eq!(c.now_unix(), 42);
+}
+
+// ---------------- multi-hub config & service renderers ----------------
+
+#[test]
+fn multi_hub_config_roundtrip_legacy_compat_and_masking() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // Missing config -> default
+    assert_eq!(
+        load_config_from(&dir.path().join("missing.toml")).unwrap(),
+        FarmConfig::default()
+    );
+
+    // Legacy flat config parses cleanly with zero breaking changes
+    let legacy_path = dir.path().join("legacy.toml");
+    std::fs::write(
+        &legacy_path,
+        "hub = \"https://legacy.example.ts.net\"\ntoken = \"legacy-secret\"\ntheme = \"dark\"\nrefresh_secs = 4\n",
+    )
+    .unwrap();
+    let legacy = load_config_from(&legacy_path).unwrap();
+    assert_eq!(legacy.hub.as_deref(), Some("https://legacy.example.ts.net"));
+    assert_eq!(legacy.token.as_deref(), Some("legacy-secret"));
+    assert_eq!(active_profile_name(&legacy), "legacy");
+
+    // Multi-hub config round-trip with Unix 0600 enforcement
+    let mut cfg = FarmConfig {
+        current: Some("office".into()),
+        token: Some("top-level-secret".into()),
+        theme: Some("light".into()),
+        refresh_secs: Some(3),
+        default_minutes: Some(45),
+        ..FarmConfig::default()
+    };
+    cfg.hubs.insert(
+        "office".into(),
+        HubProfile {
+            url: "https://office.example.ts.net".into(),
+            token: Some("office-raw-secret".into()),
+            token_file: None,
+            token_command: None,
+            label: Some("Office Lab".into()),
+        },
+    );
+    cfg.hubs.insert(
+        "ci".into(),
+        HubProfile {
+            url: "https://ci.example.com".into(),
+            token: None,
+            token_file: Some("/tmp/ci.token".into()),
+            token_command: Some(vec!["echo".into(), "tok".into()]),
+            label: None,
+        },
+    );
+
+    let path = dir.path().join("farm").join("config.toml");
+    save_config_to(&path, &cfg).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    assert_eq!(load_config_from(&path).unwrap(), cfg);
+    assert_eq!(active_profile_name(&cfg), "office");
+
+    // Masked JSON never leaks any raw token
+    let masked = masked_config_json(&cfg);
+    assert_eq!(masked["token"], "***");
+    assert_eq!(masked["hubs"]["office"]["token"], "***");
+    assert_eq!(masked["hubs"]["ci"]["token_file"], "/tmp/ci.token");
+    assert!(!masked.to_string().contains("office-raw-secret"));
+    assert!(!masked.to_string().contains("top-level-secret"));
+}
+
+#[rstest]
+#[case("https://farm.example.ts.net/", Ok("https://farm.example.ts.net"))]
+#[case("HTTP://127.0.0.1:8780///", Ok("http://127.0.0.1:8780"))]
+#[case("http://[::1]:8780/", Ok("http://[::1]:8780"))]
+#[case("", Err(()))]
+#[case("farm.example.ts.net", Err(()))]
+#[case("ftp://farm.example.ts.net", Err(()))]
+#[case("https://", Err(()))]
+#[case("https://farm.example.ts.net:70000", Err(()))]
+fn normalize_hub_url_matrix(#[case] raw: &str, #[case] expected: Result<&str, ()>) {
+    match expected {
+        Ok(want) => assert_eq!(normalize_hub_url(raw).unwrap(), want),
+        Err(()) => assert!(normalize_hub_url(raw).is_err()),
+    }
+}
+
+#[rstest]
+#[case("https://devicefarm.ts.example.dev", "devicefarm")]
+#[case("https://Office-Lab.example.com:8780/", "office-lab")]
+#[case("https://local.example.com", "local-hub")]
+#[case("http://100.64.0.12:8780", "100-64-0-12")]
+#[case("http://127.0.0.1:8780", "loopback")]
+#[case("", "hub")]
+fn derive_hub_name_matrix(#[case] url: &str, #[case] expected: &str) {
+    let derived = derive_hub_name(url);
+    assert_eq!(derived, expected);
+    assert!(validate_hub_name(&derived).is_ok());
+}
+
+#[rstest]
+#[case("office", true)]
+#[case("prod.us-1_a", true)]
+#[case("", false)]
+#[case("local", false)]
+#[case("LOCAL", false)]
+#[case("bad/slash", false)]
+#[case("bad..dots", false)]
+fn validate_hub_name_matrix(#[case] name: &str, #[case] ok: bool) {
+    assert_eq!(validate_hub_name(name).is_ok(), ok);
+}
+
+#[rstest]
+#[case(
+    (true, Some("https://flag.example.com"), Some("staging")),
+    (Some("https://env.example.com"), Some("office")),
+    (Some("office"), Some("https://legacy.example.com")),
+    ("local", true, HubSource::Local)
+)]
+#[case(
+    (false, Some("https://flag.example.com/"), Some("staging")),
+    (Some("https://env.example.com"), Some("office")),
+    (Some("office"), Some("https://legacy.example.com")),
+    ("flag", false, HubSource::Flag)
+)]
+#[case(
+    (false, None, Some("staging")),
+    (Some("https://env.example.com/"), Some("office")),
+    (Some("office"), Some("https://legacy.example.com")),
+    ("env", false, HubSource::Env)
+)]
+#[case(
+    (false, None, Some("staging")),
+    (None, Some("office")),
+    (Some("office"), Some("https://legacy.example.com")),
+    ("staging", false, HubSource::Profile("staging".into()))
+)]
+#[case(
+    (false, None, None),
+    (None, Some("staging")),
+    (Some("office"), Some("https://legacy.example.com")),
+    ("staging", false, HubSource::Profile("staging".into()))
+)]
+#[case(
+    (false, None, Some("local")),
+    (None, None),
+    (Some("office"), Some("https://legacy.example.com")),
+    ("local", true, HubSource::Local)
+)]
+#[case(
+    (false, None, None),
+    (None, None),
+    (Some("office"), Some("https://legacy.example.com")),
+    ("office", false, HubSource::Profile("office".into()))
+)]
+#[case(
+    (false, None, None),
+    (None, None),
+    (Some("local"), Some("https://legacy.example.com")),
+    ("local", true, HubSource::Local)
+)]
+#[case(
+    (false, None, None),
+    (None, None),
+    (None, Some("https://legacy.example.com/")),
+    ("legacy", false, HubSource::LegacyConfig)
+)]
+#[case(
+    (false, None, None),
+    (None, None),
+    (None, None),
+    ("local", true, HubSource::Local)
+)]
+fn resolve_target_with_priority_matrix(
+    #[case] flags: (bool, Option<&str>, Option<&str>),
+    #[case] env: (Option<&str>, Option<&str>),
+    #[case] cfg_fields: (Option<&str>, Option<&str>),
+    #[case] expected: (&str, bool, HubSource),
+) {
+    let (local_flag, hub_flag, profile_flag) = flags;
+    let (env_hub, env_profile) = env;
+    let (current, legacy_hub) = cfg_fields;
+    let (expected_name, expected_local, expected_source) = expected;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("local.url"), "http://127.0.0.1:9191\n").unwrap();
+    std::fs::write(dir.path().join("local.token"), "local-tok\n").unwrap();
+    let tok_file = dir.path().join("staging.token");
+    std::fs::write(&tok_file, "staging-file-tok\n").unwrap();
+
+    let mut cfg = FarmConfig {
+        current: current.map(str::to_string),
+        hub: legacy_hub.map(str::to_string),
+        token: Some("legacy-tok".into()),
+        ..FarmConfig::default()
+    };
+    cfg.hubs.insert(
+        "office".into(),
+        HubProfile {
+            url: "https://office.example.ts.net".into(),
+            token: Some("office-tok".into()),
+            ..HubProfile::default()
+        },
+    );
+    cfg.hubs.insert(
+        "staging".into(),
+        HubProfile {
+            url: "https://staging.example.ts.net".into(),
+            token_file: Some(tok_file.display().to_string()),
+            ..HubProfile::default()
+        },
+    );
+
+    let resolved = resolve_target_with(
+        &cfg,
+        hub_flag,
+        profile_flag,
+        None,
+        local_flag,
+        env_hub,
+        env_profile,
+        None,
+        Some(dir.path()),
+    )
+    .unwrap();
+    assert_eq!(resolved.name, expected_name);
+    assert_eq!(resolved.use_local, expected_local);
+    assert_eq!(resolved.source, expected_source);
+    if expected_name == "staging" {
+        assert_eq!(resolved.token.as_deref(), Some("staging-file-tok"));
+    }
+}
+
+#[test]
+fn resolve_target_unknown_profile_errors_and_token_command_works() {
+    let mut cfg = FarmConfig::default();
+    assert!(resolve_target_with(&cfg, None, Some("missing"), None, false, None, None, None, None).is_err());
+    #[cfg(unix)]
+    {
+        let cmd = vec!["/bin/sh".into(), "-c".into(), "printf ' cmd-secret \\n'".into()];
+        assert_eq!(run_token_command(&cmd).as_deref(), Some("cmd-secret"));
+        cfg.hubs.insert(
+            "cmdhub".into(),
+            HubProfile {
+                url: "https://cmd.example.ts.net".into(),
+                token_command: Some(cmd),
+                ..HubProfile::default()
+            },
+        );
+        let r = resolve_target_with(&cfg, None, Some("cmdhub"), None, false, None, None, None, None).unwrap();
+        assert_eq!(r.token.as_deref(), Some("cmd-secret"));
+    }
+}
+
+#[test]
+fn hub_and_agent_config_and_service_renderers() {
+    let hub_toml = render_hub_config_toml(
+        "0.0.0.0:8780",
+        std::path::Path::new("/var/lib/farm/farm.db"),
+        Some("https://farm.example.ts.net"),
+        true,
+        Some("alice@example.com"),
+        Some("lab-mac"),
+        Some("0123456789abcdef"),
+    );
+    let hub_cfg: HubConfig = toml::from_str(&hub_toml).unwrap();
+    assert_eq!(hub_cfg.listen, "0.0.0.0:8780");
+    assert_eq!(hub_cfg.public_url.as_deref(), Some("https://farm.example.ts.net"));
+    assert!(hub_cfg.tailnet_only);
+    assert_eq!(hub_cfg.admins, vec!["alice@example.com"]);
+    assert_eq!(hub_cfg.agents.len(), 1);
+    assert_eq!(hub_cfg.agents[0].id, "lab-mac");
+    assert_eq!(hub_cfg.agents[0].token_sha256, "0123456789abcdef");
+
+    let agent_toml = render_agent_config_toml(
+        "https://farm.example.ts.net/v1/agent/ws",
+        "lab-mac",
+        Some(std::path::Path::new("/tmp/agent-lab-mac.token")),
+        None,
+        true,
+        true,
+        true,
+        false,
+    );
+    assert!(!agent_toml.contains("\ntoken ="));
+    let agent_cfg: AgentConfig = toml::from_str(&agent_toml).unwrap();
+    assert_eq!(agent_cfg.hub, "wss://farm.example.ts.net");
+    assert_eq!(agent_cfg.id, "lab-mac");
+    assert_eq!(agent_cfg.token_file.as_deref(), Some("/tmp/agent-lab-mac.token"));
+    assert!(agent_cfg.android.unwrap().enabled);
+    assert!(!agent_cfg.ios_sim.unwrap().enabled);
+
+    let agent_http = render_agent_config_toml(
+        "http://10.0.0.2:8780/agent/connect",
+        "linux-1",
+        None,
+        Some(&["cat".into(), "/run/secrets/tok".into()]),
+        true,
+        false,
+        false,
+        false,
+    );
+    let agent_http_cfg: AgentConfig = toml::from_str(&agent_http).unwrap();
+    assert_eq!(agent_http_cfg.hub, "ws://10.0.0.2:8780");
+
+    let plist = render_agent_launchd_plist(
+        std::path::Path::new("/usr/local/bin/farm"),
+        std::path::Path::new("/Users/alice/.config/farm/agent.toml"),
+        std::path::Path::new("/Users/alice/.farm/agent.log"),
+    );
+    assert!(plist.contains("io.aislopware.farm.agent"));
+    assert!(plist.contains("<string>agent</string>"));
+    assert!(plist.contains("--config"));
+
+    let unit = render_agent_systemd_unit(
+        std::path::Path::new("/usr/local/bin/farm"),
+        std::path::Path::new("/etc/farm/agent.toml"),
+    );
+    assert!(unit.contains("ExecStart=\"/usr/local/bin/farm\" agent --config \"/etc/farm/agent.toml\""));
+    assert!(unit.contains("Restart=always"));
 }

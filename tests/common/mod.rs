@@ -295,6 +295,10 @@ pub async fn register_fake_agent(
 ) -> mpsc::Receiver<HubMsg> {
     let (tx, rx) = mpsc::channel(64);
     let conn_id = hub.next_conn.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let (drained, drain_note) = match hub.drained_agents.lock().await.get(agent_id) {
+        Some(note) => (true, note.clone()),
+        None => (false, None),
+    };
     hub.agents.lock().await.insert(
         agent_id.into(),
         AgentConn {
@@ -305,6 +309,8 @@ pub async fn register_fake_agent(
             capabilities: caps,
             catalog,
             conn_id,
+            drained,
+            drain_note,
         },
     );
     let now = hub.now();
@@ -554,6 +560,10 @@ impl TestFarm {
 
     pub fn client(&self, token: Option<&str>) -> farm::api::FarmClient {
         farm::api::FarmClient::new(self.base_url.clone(), token.map(str::to_string)).expect("build FarmClient")
+    }
+
+    pub fn stop_agent(&self) {
+        self.agent_task.abort();
     }
 }
 

@@ -1,6 +1,6 @@
 //! Picking a device for a lease request: filters, sticky preference, fairness, queueing.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
@@ -249,6 +249,7 @@ pub fn validate_lease_id(id: &str) -> Result<(), String> {
 fn refusal_reason(
     d: &DevEntry,
     agent_caps: Option<DeviceCapabilities>,
+    drained_agents: &HashSet<String>,
     busy: &HashMap<String, String>,
     req: &LeaseRequest,
 ) -> Option<String> {
@@ -326,6 +327,9 @@ fn refusal_reason(
             }
         }
     }
+    if drained_agents.contains(&d.agent) {
+        return Some(format!("agent '{}' is drained", d.agent));
+    }
     if let Some(holder) = busy.get(&d.info.id) {
         return Some(format!("leased by {holder}"));
     }
@@ -356,15 +360,26 @@ impl Hub {
             .collect()
     }
 
+    async fn drained_agent_set(&self) -> HashSet<String> {
+        let mut set: HashSet<String> = self.drained_agents.lock().await.keys().cloned().collect();
+        for (id, a) in self.agents.lock().await.iter() {
+            if a.drained {
+                set.insert(id.clone());
+            }
+        }
+        set
+    }
+
     /// Devices that match `req` and are free now.
     async fn free_matching(&self, req: &LeaseRequest) -> Vec<String> {
         let busy = self.active_device_holders().await;
         let agent_caps = self.agent_cap_map().await;
+        let drained = self.drained_agent_set().await;
         self.devices
             .read()
             .await
             .iter()
-            .filter(|(_, d)| refusal_reason(d, agent_caps.get(&d.agent).copied(), &busy, req).is_none())
+            .filter(|(_, d)| refusal_reason(d, agent_caps.get(&d.agent).copied(), &drained, &busy, req).is_none())
             .map(|(id, _)| id.clone())
             .collect()
     }
@@ -669,6 +684,7 @@ impl Hub {
     pub async fn queue_view(&self) -> QueueView {
         let busy = self.active_device_holders().await;
         let agent_caps = self.agent_cap_map().await;
+        let drained = self.drained_agent_set().await;
         let snapshot: Vec<(String, String, i64, u32, LeaseRequest)> = self
             .waiters
             .lock()
@@ -696,7 +712,7 @@ impl Hub {
                 dev_list.sort_by(|a, b| a.info.id.cmp(&b.info.id));
                 for d in dev_list {
                     let ac = agent_caps.get(&d.agent).copied();
-                    if let Some(why) = refusal_reason(d, ac, &busy, &req) {
+                    if let Some(why) = refusal_reason(d, ac, &drained, &busy, &req) {
                         reasons.push(format!("{}: {why}", d.info.id));
                     }
                 }

@@ -289,9 +289,13 @@ pub fn capabilities_summary(caps: DeviceCapabilities) -> String {
 pub fn audit_action_tone(action: &str) -> Tone {
     if action.ends_with(".denied") || action.ends_with(".refused") {
         Tone::Danger
-    } else if action == "lease.revoke" || action.contains("fail") || action == "agent.disconnect" {
+    } else if action == "lease.revoke"
+        || action.contains("fail")
+        || action == "agent.disconnect"
+        || action == "agent.drain"
+    {
         Tone::Warning
-    } else if action == "lease.create" || action == "agent.connect" {
+    } else if action == "lease.create" || action == "agent.connect" || action == "agent.undrain" {
         Tone::Success
     } else {
         Tone::Neutral

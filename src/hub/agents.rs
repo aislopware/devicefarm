@@ -11,6 +11,7 @@ use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
+use super::identity::Principal;
 use super::{AgentConn, DevEntry, Hub};
 use crate::proto::{AgentMsg, CatalogTemplate, DeviceInfo, DeviceState, HubEvent, HubMsg, Platform, StreamKind};
 use crate::util::{sha256_hex, short_id};
@@ -88,6 +89,10 @@ impl Hub {
                     catalog,
                     ..
                 } => {
+                    let (drained, drain_note) = match self.drained_agents.lock().await.get(&agent_id) {
+                        Some(note) => (true, note.clone()),
+                        None => (false, None),
+                    };
                     self.agents.lock().await.insert(
                         agent_id.clone(),
                         AgentConn {
@@ -98,6 +103,8 @@ impl Hub {
                             capabilities,
                             catalog,
                             conn_id,
+                            drained,
+                            drain_note,
                         },
                     );
                     registered = true;
@@ -364,6 +371,84 @@ impl Hub {
         if let Some(tx) = self.pending_streams.lock().await.remove(stream_id) {
             let _ = tx.send(ws);
         }
+    }
+
+    async fn agent_known(&self, id: &str) -> bool {
+        if self.cfg.agents.iter().any(|a| a.id == id) {
+            return true;
+        }
+        if self.agents.lock().await.contains_key(id) {
+            return true;
+        }
+        if self.drained_agents.lock().await.contains_key(id) {
+            return true;
+        }
+        self.devices.read().await.values().any(|d| d.agent == id)
+    }
+
+    /// Place an agent into drain mode so new leases skip its devices while existing leases continue.
+    ///
+    /// Returns `false` if `id` is not a known agent.
+    pub async fn drain_agent(self: &Arc<Self>, id: &str, note: Option<String>, actor: Option<&Principal>) -> bool {
+        if !self.agent_known(id).await {
+            return false;
+        }
+        let note = note.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        self.drained_agents.lock().await.insert(id.to_string(), note.clone());
+        let online = {
+            let mut agents = self.agents.lock().await;
+            if let Some(conn) = agents.get_mut(id) {
+                conn.drained = true;
+                conn.drain_note.clone_from(&note);
+                true
+            } else {
+                false
+            }
+        };
+        let detail = match &note {
+            Some(n) => Some(format!("{id}: {n}")),
+            None => Some(id.to_string()),
+        };
+        match actor {
+            Some(p) => self.audit(p, "agent.drain", None, None, detail).await,
+            None => self.audit_sys("agent.drain", None, None, detail).await,
+        }
+        self.emit(HubEvent::AgentChanged {
+            agent_id: id.to_string(),
+            online,
+        });
+        true
+    }
+
+    /// Return a drained agent to active lease rotation and wake any queued waiters.
+    ///
+    /// Returns `false` if `id` is not a known agent.
+    pub async fn undrain_agent(self: &Arc<Self>, id: &str, actor: Option<&Principal>) -> bool {
+        if !self.agent_known(id).await {
+            return false;
+        }
+        self.drained_agents.lock().await.remove(id);
+        let online = {
+            let mut agents = self.agents.lock().await;
+            if let Some(conn) = agents.get_mut(id) {
+                conn.drained = false;
+                conn.drain_note = None;
+                true
+            } else {
+                false
+            }
+        };
+        let detail = Some(id.to_string());
+        match actor {
+            Some(p) => self.audit(p, "agent.undrain", None, None, detail).await,
+            None => self.audit_sys("agent.undrain", None, None, detail).await,
+        }
+        self.emit(HubEvent::AgentChanged {
+            agent_id: id.to_string(),
+            online,
+        });
+        self.dispatch_waiters().await;
+        true
     }
 }
 

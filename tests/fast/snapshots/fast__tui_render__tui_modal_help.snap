@@ -2,7 +2,7 @@
 source: tests/fast/tui_render.rs
 expression: "buffer_to_text(&render_buffer(&state, 120, 36))"
 ---
- farm  [1] Overview [2] Devices (3) [3] Leases (1) [4] Usage [5] Audit          Q:1 ● LIVE Alice Example [Admin] v0.2.0
+ farm [local] [1] Overview [2] Devices (3) [3] Leases (1) [4] Usage [5] Audit   Q:1 ● LIVE Alice Example [Admin] v0.2.0
  3 devices on 2 agents  · 1 queued
 ╭ In Use ──────────╮╭ Free Now ────────╮╭ Needs a Look ────╮╭ Leases (24h) ────╮╭ Device Time (24h)╮╭ Agents Online ───╮
 │1 / 3             ││1                 ││1                 ││2                 ││5.0 h             ││2 / 2             │
@@ -14,22 +14,22 @@ expression: "buffer_to_text(&render_buffer(&state, 120, 36))"
 │     │            │Ctrl+K / :         Open Command Palette (jump to pages, devices, agents,       █│Released] 2h ago ·│
 │     │            │actions)                                                                       █│                  │
 │     │            │n                  Open New Lease allocation dialog                            █│                  │
+│     │            │H                  Open Hub Switcher (switch, join, or remove hubs)            █│                  │
 │     │            │r                  Force refresh active view                                   █│                  │
 │     │            │T                  Toggle Dark / Light theme                                   █│                  │
 │     │            │?                  Toggle this Help overlay                                    █│                  │
 │     │            │q / Ctrl+C         Quit farm TUI                                               █│                  │
 │     │            │                                                                               █│                  │
 │     │            │Navigation & Filtering                                                         █│                  │
-│     │            │j / k / ↑ / ↓      Move selection (Ctrl+D/U, PgDn/PgUp, g/G for jumps)         █│                  │
-│     │            │Tab / Shift+Tab    Cycle focused panel / section                               █│                  │
-│12.5%│            │Enter              Open Device Detail (or confirm modal)                       ║│──────────────────╯
-│     │            │Esc / Backspace    Close modal / clear search / return from Device Detail      ║│──────────────────╮
-│     │            │/                  Start inline search filter                                  ║│ANDROID01: …      │
+│     │            │j / k / ↑ / ↓      Move selection (Ctrl+D/U, PgDn/PgUp, g/G for jumps)         ║│                  │
+│12.5%│            │Tab / Shift+Tab    Cycle focused panel / section                               ║│──────────────────╯
+│     │            │Enter              Open Device Detail (or confirm modal)                       ║│──────────────────╮
+│     │            │Esc / Backspace    Close modal / clear search / return from Device Detail      ║│ANDROID01: …      │
+│     │            │/                  Start inline search filter                                  ║│                  │
 │     │            │p / A / f / s / o  Cycle Platform / Agent / Status-Action / Sort / Direction   ║│                  │
 │     │            │[ / ]              Step time window (24h / 7d / 30d / 90d)                     ║│                  │
 │     │            │c                  Clear all filters on current tab                            ║│                  │
-│     │            │                                                                               ║│                  │
-│     │            │Device & Lease Actions                                                         ▼│──────────────────╯
+│     │            │                                                                               ▼│──────────────────╯
 │     │            │j/k scroll · Esc/? close                                                        │──────────────────╮
 │     │            ╰────────────────────────────────────────────────────────────────────────────────╯e.com · 1 dev · ad│
 │     │                                                              ││  ● agent-2  lab-host-2.example.com · 2 dev · ad│
@@ -37,4 +37,4 @@ expression: "buffer_to_text(&render_buffer(&state, 120, 36))"
 │     └──────────────────────────────────────────────────────────────││                                                │
 │Jun 08                           Jun 12                       Jun 15││                                                │
 ╰────────────────────────────────────────────────────────────────────╯╰────────────────────────────────────────────────╯
-Tab pane  Enter open  p platform  A agent  n lease  r refresh  Ctrl+K palette  ? help  q quit
+Tab pane  Enter open  p platform  A agent  n lease  H hubs  r refresh  Ctrl+K palette  ? help  q quit

@@ -143,6 +143,8 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/v1/devices/{id}/screenshot", get(device_screenshot))
         .route("/v1/devices/{id}/disable", post(disable))
         .route("/v1/devices/{id}/enable", post(enable))
+        .route("/v1/agents/{id}/drain", post(drain_agent))
+        .route("/v1/agents/{id}/undrain", post(undrain_agent))
         .route("/v1/leases", get(leases).post(create_lease).delete(release_run))
         .route("/v1/leases/{id}", get(get_lease).delete(release))
         .route("/v1/leases/{id}/renew", post(renew))
@@ -264,17 +266,29 @@ async fn authorize_lease_access(
 async fn status(State(hub): S, ConnectInfo(peer): ConnectInfo<SocketAddr>, h: HeaderMap) -> R<Json<StatusView>> {
     let p = who(&hub, peer, &h).await?;
     reject_handover(&p)?;
+    let drained_map = hub.drained_agents.lock().await.clone();
     let mut agents: Vec<AgentStatus> = hub
         .agents
         .lock()
         .await
         .iter()
-        .map(|(id, a)| AgentStatus {
-            id: id.clone(),
-            hostname: a.hostname.clone(),
-            version: Some(a.version.clone()),
-            agent_device_version: a.agent_device_version.clone(),
-            capabilities: a.capabilities,
+        .map(|(id, a)| {
+            let (drained, drain_note) = if a.drained {
+                (true, a.drain_note.clone())
+            } else if let Some(note) = drained_map.get(id) {
+                (true, note.clone())
+            } else {
+                (false, None)
+            };
+            AgentStatus {
+                id: id.clone(),
+                hostname: a.hostname.clone(),
+                version: Some(a.version.clone()),
+                agent_device_version: a.agent_device_version.clone(),
+                capabilities: a.capabilities,
+                drained,
+                drain_note,
+            }
         })
         .collect();
     agents.sort_by(|a, b| a.id.cmp(&b.id));
@@ -575,6 +589,42 @@ async fn enable(
     Path(id): Path<String>,
 ) -> R<Json<Value>> {
     set_disabled(hub, peer, h, id, false, None).await
+}
+
+async fn drain_agent(
+    State(hub): S,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    body: Option<Json<NoteBody>>,
+) -> R<StatusCode> {
+    let p = who(&hub, peer, &h).await?;
+    reject_handover(&p)?;
+    if !p.admin {
+        return Err(err(StatusCode::FORBIDDEN, "ADMIN_ONLY", "admins only"));
+    }
+    let note = body.and_then(|b| b.0.note);
+    if !hub.drain_agent(&id, note, Some(&p)).await {
+        return Err(err(StatusCode::NOT_FOUND, "AGENT_NOT_FOUND", "no such agent"));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn undrain_agent(
+    State(hub): S,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> R<StatusCode> {
+    let p = who(&hub, peer, &h).await?;
+    reject_handover(&p)?;
+    if !p.admin {
+        return Err(err(StatusCode::FORBIDDEN, "ADMIN_ONLY", "admins only"));
+    }
+    if !hub.undrain_agent(&id, Some(&p)).await {
+        return Err(err(StatusCode::NOT_FOUND, "AGENT_NOT_FOUND", "no such agent"));
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]
@@ -1676,4 +1726,406 @@ async fn usage(
         .map(|(id, d)| (id.clone(), d.info.platform))
         .collect();
     Ok(Json(super::stats::usage(&spans, &platforms, from, to, bucket, t)))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr};
+
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode, header};
+    use tower::ServiceExt as _;
+
+    use super::*;
+    use crate::api::FarmClient;
+    use crate::hub::{AgentConn, AgentCred, DevEntry, HubConfig, TokenCred};
+    use crate::proto::{DeviceCapabilities, DeviceInfo};
+
+    fn test_hub_config(admin_tok: &str, user_tok: &str, agent_tok: &str) -> HubConfig {
+        HubConfig {
+            listen: "127.0.0.1:0".into(),
+            db: ":memory:".into(),
+            adb_port_base: 26001,
+            tailscale_socket: String::new(),
+            public_url: Some("http://127.0.0.1:8780".into()),
+            admins: Vec::new(),
+            allow_users: Vec::new(),
+            allow_tags: Vec::new(),
+            default_minutes: 30,
+            max_minutes_user: 120,
+            max_minutes_ci: 120,
+            max_leases_user: 4,
+            max_leases_ci: 4,
+            sticky_days: 14,
+            expire_every_secs: 60,
+            agents: vec![
+                AgentCred {
+                    id: "agent-a".into(),
+                    token_sha256: sha256_hex(agent_tok),
+                },
+                AgentCred {
+                    id: "agent-b".into(),
+                    token_sha256: sha256_hex("agent-b-secret"),
+                },
+            ],
+            tokens: vec![
+                TokenCred {
+                    name: "admin-user".into(),
+                    sha256: sha256_hex(admin_tok),
+                    admin: true,
+                    role: Some("admin".into()),
+                    max_leases: None,
+                    max_minutes: None,
+                },
+                TokenCred {
+                    name: "ci-user".into(),
+                    sha256: sha256_hex(user_tok),
+                    admin: false,
+                    role: Some("ci".into()),
+                    max_leases: None,
+                    max_minutes: None,
+                },
+            ],
+            proxy_listen: None,
+            tailnet_only: true,
+            victorialogs: None,
+            releases: None,
+        }
+    }
+
+    async fn register_fake_agent_and_device(
+        hub: &Arc<Hub>,
+        agent_id: &str,
+        dev_id: &str,
+    ) -> tokio::sync::mpsc::Receiver<HubMsg> {
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        let (drained, drain_note) = match hub.drained_agents.lock().await.get(agent_id) {
+            Some(n) => (true, n.clone()),
+            None => (false, None),
+        };
+        hub.agents.lock().await.insert(
+            agent_id.into(),
+            AgentConn {
+                tx,
+                hostname: format!("{agent_id}.example.com"),
+                version: "0.1.0".into(),
+                agent_device_version: None,
+                capabilities: DeviceCapabilities {
+                    adb: true,
+                    screenshot: true,
+                    ..DeviceCapabilities::default()
+                },
+                catalog: Vec::new(),
+                conn_id: hub.next_conn.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                drained,
+                drain_note,
+            },
+        );
+        let now_ts = hub.now();
+        sqlx::query(
+            "INSERT INTO devices (id, platform, kind, serial, model, name, os_version, agent_id, first_seen, last_seen)
+             VALUES (?,?,?,?,?,?,?,?,?,?)
+             ON CONFLICT(id) DO UPDATE SET agent_id = excluded.agent_id, last_seen = excluded.last_seen",
+        )
+        .bind(dev_id)
+        .bind("android")
+        .bind("real")
+        .bind(dev_id)
+        .bind("Pixel 9")
+        .bind(dev_id)
+        .bind("15")
+        .bind(agent_id)
+        .bind(now_ts)
+        .bind(now_ts)
+        .execute(&hub.db)
+        .await
+        .unwrap();
+        hub.devices.write().await.insert(
+            dev_id.into(),
+            DevEntry {
+                info: DeviceInfo {
+                    id: dev_id.into(),
+                    platform: Platform::Android,
+                    kind: DeviceKind::Real,
+                    driver: None,
+                    serial: dev_id.into(),
+                    model: "Pixel 9".into(),
+                    name: dev_id.into(),
+                    os_version: "15".into(),
+                    class: Some("phone".into()),
+                    state: DeviceState::Ready,
+                    detail: None,
+                    tags: Vec::new(),
+                    capabilities: DeviceCapabilities {
+                        adb: true,
+                        screenshot: true,
+                        ..DeviceCapabilities::default()
+                    },
+                    props: BTreeMap::new(),
+                },
+                agent: agent_id.into(),
+                online: true,
+                disabled: false,
+                adb_port: None,
+            },
+        );
+        rx
+    }
+
+    fn loopback_req(method: Method, uri: &str, token_opt: Option<&str>, body: Option<String>) -> Request<Body> {
+        let mut builder = Request::builder().method(method).uri(uri);
+        if let Some(tok) = token_opt {
+            builder = builder.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+        }
+        if body.is_some() {
+            builder = builder.header(header::CONTENT_TYPE, "application/json");
+        }
+        let mut req = builder.body(body.map_or_else(Body::empty, Body::from)).unwrap();
+        req.extensions_mut()
+            .insert(ConnectInfo(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40000)));
+        req
+    }
+
+    #[tokio::test]
+    async fn drain_and_undrain_endpoints_authz_status_alloc_queue_and_client() {
+        let admin_tok = "adm-tok";
+        let user_tok = "usr-tok";
+        let hub = Hub::open(test_hub_config(admin_tok, user_tok, "ag-tok")).await.unwrap();
+        let _rx_a = register_fake_agent_and_device(&hub, "agent-a", "android-a1").await;
+        let _rx_b = register_fake_agent_and_device(&hub, "agent-b", "android-b1").await;
+
+        let app = router(hub.clone());
+
+        // Non-admin -> 403 ADMIN_ONLY
+        let resp = app
+            .clone()
+            .oneshot(loopback_req(
+                Method::POST,
+                "/v1/agents/agent-a/drain",
+                Some(user_tok),
+                Some(r#"{"note":"maint"}"#.into()),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+        let body: ApiErrorBody = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body.code.as_deref(), Some("ADMIN_ONLY"));
+
+        // Unknown agent -> 404 AGENT_NOT_FOUND (drain & undrain)
+        let resp = app
+            .clone()
+            .oneshot(loopback_req(
+                Method::POST,
+                "/v1/agents/does-not-exist/drain",
+                Some(admin_tok),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let resp = app
+            .clone()
+            .oneshot(loopback_req(
+                Method::POST,
+                "/v1/agents/does-not-exist/undrain",
+                Some(admin_tok),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        // Non-admin undrain -> 403 ADMIN_ONLY
+        let resp = app
+            .clone()
+            .oneshot(loopback_req(
+                Method::POST,
+                "/v1/agents/agent-a/undrain",
+                Some(user_tok),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // Active lease on agent-a before drain must survive draining!
+        let admin_p = hub
+            .principal(IpAddr::V4(Ipv4Addr::LOCALHOST), Some(admin_tok))
+            .await
+            .unwrap();
+        let existing_lease = hub
+            .allocate(
+                &admin_p,
+                LeaseRequest {
+                    device: Some("android-a1".into()),
+                    ..LeaseRequest::default()
+                },
+            )
+            .await
+            .ok()
+            .unwrap();
+        assert_eq!(existing_lease.device_id, "android-a1");
+
+        // Handover token scoped to that real active lease -> 403 HANDOVER_RESTRICTED
+        let handover_raw = "handover-secret-1";
+        hub.handover_tokens.lock().await.insert(
+            sha256_hex(handover_raw),
+            HandoverToken {
+                lease_id: existing_lease.id.clone(),
+                principal: existing_lease.principal.clone(),
+                expires_at: hub.now() + 600,
+            },
+        );
+        let resp = app
+            .clone()
+            .oneshot(loopback_req(
+                Method::POST,
+                "/v1/agents/agent-a/drain",
+                Some(handover_raw),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+        let body: ApiErrorBody = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body.code.as_deref(), Some("HANDOVER_RESTRICTED"));
+
+        // Admin drains agent-a with note -> 204 No Content
+        let mut events_rx = hub.events.subscribe();
+        let resp = app
+            .clone()
+            .oneshot(loopback_req(
+                Method::POST,
+                "/v1/agents/agent-a/drain",
+                Some(admin_tok),
+                Some(r#"{"note":"OS upgrade"}"#.into()),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+        // Existing lease is still active (ended_at IS NULL)
+        let still_live = hub.lease(&existing_lease.id).await.unwrap();
+        assert!(still_live.ended_at.is_none());
+
+        // Event emitted
+        let mut saw_agent_changed = false;
+        while let Ok((_, ev)) = events_rx.try_recv() {
+            if matches!(ev, HubEvent::AgentChanged { ref agent_id, online: true } if agent_id == "agent-a") {
+                saw_agent_changed = true;
+            }
+        }
+        assert!(saw_agent_changed);
+
+        // GET /v1/status shows drained = true & drain_note = "OS upgrade"
+        let resp = app
+            .clone()
+            .oneshot(loopback_req(Method::GET, "/v1/status", Some(admin_tok), None))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 16384).await.unwrap();
+        let st: StatusView = serde_json::from_slice(&bytes).unwrap();
+        let a_st = st.agents.iter().find(|a| a.id == "agent-a").unwrap();
+        assert!(a_st.drained);
+        assert_eq!(a_st.drain_note.as_deref(), Some("OS upgrade"));
+        let b_st = st.agents.iter().find(|a| a.id == "agent-b").unwrap();
+        assert!(!b_st.drained);
+        assert_eq!(b_st.drain_note, None);
+
+        // Release existing lease on android-a1; android-a1 is free, yet allocation MUST skip drained agent-a
+        hub.end_lease(&still_live, "released", Some(&admin_p), false)
+            .await
+            .unwrap();
+        let alloc_on_a = hub
+            .allocate(
+                &admin_p,
+                LeaseRequest {
+                    device: Some("android-a1".into()),
+                    ..LeaseRequest::default()
+                },
+            )
+            .await;
+        assert!(matches!(alloc_on_a, Err(AllocError::NoneFree(_))));
+
+        // Unconstrained allocation picks android-b1 on undrained agent-b
+        let picked_b = hub.allocate(&admin_p, LeaseRequest::default()).await.ok().unwrap();
+        assert_eq!(picked_b.device_id, "android-b1");
+
+        // Simulate agent-a disconnect + reconnect: drained state survives in drained_agents
+        hub.agents.lock().await.remove("agent-a");
+        let _rx_a2 = register_fake_agent_and_device(&hub, "agent-a", "android-a1").await;
+        assert!(hub.agents.lock().await.get("agent-a").unwrap().drained);
+        assert_eq!(
+            hub.agents.lock().await.get("agent-a").unwrap().drain_note.as_deref(),
+            Some("OS upgrade")
+        );
+
+        // Queue a waiter targeting android-a1; queue_view must report "agent 'agent-a' is drained"
+        let hub_wait = hub.clone();
+        let admin_wait = admin_p.clone();
+        let waiter_task = tokio::spawn(async move {
+            hub_wait
+                .allocate(
+                    &admin_wait,
+                    LeaseRequest {
+                        device: Some("android-a1".into()),
+                        wait: Some(10),
+                        ..LeaseRequest::default()
+                    },
+                )
+                .await
+        });
+        for _ in 0..50 {
+            if hub.queue_len().await > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let qv = hub.queue_view().await;
+        assert_eq!(qv.waiting.len(), 1);
+        assert!(
+            qv.waiting[0]
+                .reasons
+                .iter()
+                .any(|r| r.contains("agent 'agent-a' is drained")),
+            "expected drained reason in {:?}",
+            qv.waiting[0].reasons
+        );
+
+        // Bind a real loopback listener and test FarmClient::drain_agent / undrain_agent end-to-end!
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_app = router(hub.clone()).layer(Extension(ViaProxy(false)));
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, server_app.into_make_service_with_connect_info::<SocketAddr>()).await;
+        });
+
+        let client = FarmClient::new(format!("http://{addr}"), Some(admin_tok.into())).unwrap();
+        client.drain_agent("agent-b", Some("cable check")).await.unwrap();
+        let st2 = client.status().await.unwrap();
+        assert!(st2.agents.iter().find(|a| a.id == "agent-b").unwrap().drained);
+
+        // Undrain agent-a via FarmClient -> wakes up queued waiter immediately!
+        client.undrain_agent("agent-a").await.unwrap();
+        let woke = tokio::time::timeout(Duration::from_secs(3), waiter_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .ok()
+            .unwrap();
+        assert_eq!(woke.device_id, "android-a1");
+
+        // Audit log contains agent.drain and agent.undrain
+        let actions: Vec<(String,)> = sqlx::query_as("SELECT action FROM audit WHERE action LIKE 'agent.%'")
+            .fetch_all(&hub.db)
+            .await
+            .unwrap();
+        assert!(actions.iter().any(|(a,)| a == "agent.drain"));
+        assert!(actions.iter().any(|(a,)| a == "agent.undrain"));
+
+        server.abort();
+    }
 }

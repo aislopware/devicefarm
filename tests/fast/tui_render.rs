@@ -5,7 +5,8 @@ use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
 
 use farm::tui::state::{
-    AppState, CommandPaletteState, LeaseAccessModal, LeaseForm, LeasesViewMode, Modal, ReleaseModal, Route, Tab,
+    AppState, CommandPaletteState, HubChoice, JoinHubForm, LeaseAccessModal, LeaseForm, LeasesViewMode, Modal,
+    ReleaseModal, Route, Tab,
 };
 use farm::tui::theme::{Theme, ThemeMode};
 use farm::tui::views::render;
@@ -147,6 +148,55 @@ fn tui_snapshots_modals_and_error_banner() {
     let err_text = buffer_to_text(&err_buf);
     assert!(err_text.contains("Hub unreachable"));
     insta::assert_snapshot!("tui_hub_unreachable_banner", err_text);
+
+    // Hub Switcher modal
+    let mut hub_state = sample_tui_state(true).with_hub_name("office").with_hub_profiles(vec![
+        HubChoice {
+            name: "local".into(),
+            url: "embedded local daemon".into(),
+            auth: "local".into(),
+            is_local: true,
+            active: false,
+        },
+        HubChoice {
+            name: "ci".into(),
+            url: "https://ci.example.com".into(),
+            auth: "token-file".into(),
+            is_local: false,
+            active: false,
+        },
+        HubChoice {
+            name: "office".into(),
+            url: "https://office.example.ts.net".into(),
+            auth: "tailscale".into(),
+            is_local: false,
+            active: true,
+        },
+    ]);
+    hub_state.route = Route::Tab(Tab::Overview);
+    hub_state.modal = Some(Box::new(Modal::HubSwitcher { selected: 2 }));
+    let sw_text = buffer_to_text(&render_buffer(&hub_state, 120, 36));
+    assert!(sw_text.contains("office.example.ts.net"));
+    insta::assert_snapshot!("tui_modal_hub_switcher", sw_text);
+
+    // Join Hub modal
+    let mut form = JoinHubForm::new();
+    form.url = TextInput::new("https://staging.example.ts.net");
+    form.name = TextInput::new("staging");
+    hub_state.modal = Some(Box::new(Modal::JoinHub(form)));
+    let join_text = buffer_to_text(&render_buffer(&hub_state, 120, 36));
+    assert!(join_text.contains("staging.example.ts.net"));
+    insta::assert_snapshot!("tui_modal_join_hub", join_text);
+
+    // Overview with a drained agent badge
+    hub_state.modal = None;
+    if let Some(st) = hub_state.data.status.as_mut() {
+        st.agents[0].drained = true;
+        st.agents[0].drain_note = Some("OS upgrade".into());
+    }
+    let drained_text = buffer_to_text(&render_buffer(&hub_state, 120, 36));
+    assert!(drained_text.contains("DRAINED"));
+    insta::assert_snapshot!("tui_overview_drained_agent_120x36", drained_text);
 }
 
 fn find_word_fg(buf: &Buffer, needle: &str) -> Option<ratatui::style::Color> {

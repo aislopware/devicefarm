@@ -3,15 +3,23 @@
 #![allow(clippy::print_stderr, reason = "CLI diagnostics and JSON errors go to stderr")]
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::io::Read as _;
 use std::path::PathBuf;
 use std::process::{ExitCode, Stdio};
 use std::time::Duration;
 
 use clap::{Args, Subcommand};
+use futures_util::future::join_all;
+use serde::Serialize;
 use serde_json::json;
 
 use crate::agent::runner::RealRunner;
-use crate::api::{ApiError, AuditFilter, FarmClient, LeaseListFilter, UsageFilter, resolve_hub, resolve_token};
+use crate::api::{
+    ApiError, AuditFilter, FarmClient, FarmConfig, HubProfile, HubSource, LeaseListFilter, UsageFilter,
+    active_profile_name, config_path, derive_hub_name, load_config_from, masked_config_json, normalize_hub_url,
+    resolve_target, resolve_target_with, save_config, validate_hub_name,
+};
 use crate::doctor::{CheckStatus, run_doctor};
 use crate::local;
 use crate::mcp;
@@ -19,13 +27,16 @@ use crate::passthrough::{PassthroughError, exec_adb, exec_simctl};
 use crate::proto::{DeviceKind, DeviceView, DriverKind, LeaseMode, LeaseRequest, LeaseView, Platform};
 use crate::setup::{SetupTarget, instructions_json, instructions_markdown, run_setup};
 use crate::tui::{self, TuiArgs};
-use crate::util::fmt_ts;
+use crate::util::{fmt_ts, local_state_dir};
 
 #[derive(Args, Debug, Clone)]
 pub struct Conn {
     /// Hub URL (overrides FARM_HUB and ~/.config/farm/config.toml).
     #[arg(long, env = "FARM_HUB", global = true)]
     pub hub: Option<String>,
+    /// Named hub profile (overrides FARM_PROFILE and `current` in ~/.config/farm/config.toml).
+    #[arg(long, env = "FARM_PROFILE", global = true)]
+    pub profile: Option<String>,
     /// API token (CI); people on Tailscale or loopback need none.
     #[arg(long, env = "FARM_TOKEN", hide_env_values = true, global = true)]
     pub token: Option<String>,
@@ -148,6 +159,41 @@ pub enum Cmd {
     },
     /// Print sha256 of a token read from stdin (for hub.toml config).
     HashToken,
+    /// Join a remote hub as a client profile (or as a device host agent with `--as-agent`).
+    Join(JoinArgs),
+    /// Switch back to local mode, remove a hub profile (`--remove`), or leave as an agent (`--agent`).
+    Leave {
+        /// Optional profile name to leave or remove.
+        name: Option<String>,
+        /// Delete the saved hub profile from `~/.config/farm/config.toml`.
+        #[arg(long)]
+        remove: bool,
+        /// Leave as a device host agent (uninstall service and remove `agent.toml`).
+        #[arg(long)]
+        agent: bool,
+        /// Keep `~/.config/farm/agent.toml` when leaving with `--agent`.
+        #[arg(long)]
+        keep_config: bool,
+    },
+    /// Switch active hub target (`<profile>` or `local`).
+    Use { target: String },
+    /// List configured hub profiles (shortcut for `farm hub ls`).
+    Hubs {
+        /// Probe each hub's `/healthz` and `/v1/status` concurrently.
+        #[arg(long)]
+        probe: bool,
+    },
+    /// Inspect and update `~/.config/farm/config.toml` safely (secrets always masked).
+    Config {
+        #[command(subcommand)]
+        action: ConfigCmd,
+    },
+    /// Dispatched from top-level `farm hub ...` in `src/main.rs`.
+    #[command(skip)]
+    Hub(HubCmd),
+    /// Dispatched from top-level `farm agent ...` in `src/main.rs`.
+    #[command(skip)]
+    Agent(AgentCmd),
 }
 
 #[derive(Args, Debug, Clone)]
@@ -397,6 +443,235 @@ pub enum BaselineCmd {
     Rm { name: String },
 }
 
+/// Client hub join arguments shared by `farm join` and `farm hub join` (`add`).
+#[derive(Args, Debug, Clone)]
+pub struct ClientJoinArgs {
+    /// Hub URL (e.g. `https://farm.example.ts.net`).
+    pub url: String,
+    /// Profile alias (defaults to clean hostname label derived from URL).
+    #[arg(long)]
+    pub name: Option<String>,
+    /// Path to a file holding the bearer token.
+    #[arg(long)]
+    pub token_file: Option<String>,
+    /// Command and arguments that print the bearer token to stdout.
+    #[arg(long, num_args = 1..)]
+    pub token_command: Option<Vec<String>>,
+    /// Read the bearer token from stdin.
+    #[arg(long)]
+    pub token_stdin: bool,
+    /// Optional human-readable display label for this hub profile.
+    #[arg(long)]
+    pub label: Option<String>,
+    /// Save the profile without setting it as the active hub.
+    #[arg(long)]
+    pub no_use: bool,
+    /// Skip probing `/healthz` and `/v1/whoami` before saving.
+    #[arg(long)]
+    pub no_verify: bool,
+}
+
+/// Top-level `farm join` arguments (client join by default; agent join with `--as-agent`).
+#[derive(Args, Debug, Clone)]
+#[expect(clippy::struct_excessive_bools, reason = "CLI flags for joining a hub or agent")]
+pub struct JoinArgs {
+    #[command(flatten)]
+    pub client: ClientJoinArgs,
+    /// Join this machine as a device host agent (`agent.toml` + optional service install).
+    #[arg(long)]
+    pub as_agent: bool,
+    /// Agent id when `--as-agent` is set (defaults to local hostname).
+    #[arg(long)]
+    pub id: Option<String>,
+    /// Enable physical USB Android discovery (`--as-agent`).
+    #[arg(long)]
+    pub android: bool,
+    /// Disable physical USB Android discovery (`--as-agent`).
+    #[arg(long)]
+    pub no_android: bool,
+    /// Enable Android emulator discovery (`--as-agent`).
+    #[arg(long)]
+    pub android_emu: bool,
+    /// Enable physical USB iOS discovery (`--as-agent`).
+    #[arg(long)]
+    pub ios: bool,
+    /// Enable iOS simulator discovery (`--as-agent`).
+    #[arg(long)]
+    pub ios_sim: bool,
+    /// Output path for generated `agent.toml` (`--as-agent`).
+    #[arg(short, long)]
+    pub output: Option<PathBuf>,
+    /// Install LaunchAgent / systemd user service after generating `agent.toml` (`--as-agent`).
+    #[arg(long)]
+    pub install: bool,
+    /// Preview generated `agent.toml` without writing files (`--as-agent`).
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+/// Device host agent join arguments (`farm agent join`).
+#[derive(Args, Debug, Clone)]
+#[expect(clippy::struct_excessive_bools, reason = "CLI flags for joining as a host agent")]
+pub struct AgentJoinArgs {
+    /// Hub URL (e.g. `https://farm.example.ts.net` or `wss://farm.example.ts.net`).
+    pub url: String,
+    /// Agent id registered on the hub (defaults to local hostname).
+    #[arg(long)]
+    pub id: Option<String>,
+    /// Path to an existing token file.
+    #[arg(long)]
+    pub token_file: Option<String>,
+    /// Command and arguments that print the agent token to stdout.
+    #[arg(long, num_args = 1..)]
+    pub token_command: Option<Vec<String>>,
+    /// Read the agent token from stdin and save to a `0600` token file.
+    #[arg(long)]
+    pub token_stdin: bool,
+    /// Enable physical USB Android discovery.
+    #[arg(long)]
+    pub android: bool,
+    /// Disable physical USB Android discovery.
+    #[arg(long)]
+    pub no_android: bool,
+    /// Enable Android emulator discovery.
+    #[arg(long)]
+    pub android_emu: bool,
+    /// Enable physical USB iOS discovery.
+    #[arg(long)]
+    pub ios: bool,
+    /// Enable iOS simulator discovery.
+    #[arg(long)]
+    pub ios_sim: bool,
+    /// Output path for `agent.toml` (defaults to `~/.config/farm/agent.toml`).
+    #[arg(short, long)]
+    pub output: Option<PathBuf>,
+    /// Install LaunchAgent (macOS) or systemd user unit (Linux).
+    #[arg(long)]
+    pub install: bool,
+    /// Preview generated `agent.toml` without writing files.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum HubTokenCmd {
+    /// Generate a random 32-byte token and print its SHA-256 hash and `hub.toml` snippet.
+    Create {
+        /// Token name (`[[token]]`) or agent id (`[[agent]]`).
+        #[arg(long, default_value = "ci")]
+        name: String,
+        /// Credential kind: `user`, `admin`, `ci`, or `agent`.
+        #[arg(long, default_value = "user")]
+        kind: String,
+        /// Optional concurrent lease cap override (`[[token]]` only).
+        #[arg(long)]
+        max_leases: Option<usize>,
+        /// Optional max lease duration override in minutes (`[[token]]` only).
+        #[arg(long)]
+        max_minutes: Option<u32>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum HubCmd {
+    /// Run the hub server.
+    Serve {
+        #[arg(short, long, default_value = "/etc/farm/hub.toml")]
+        config: String,
+    },
+    /// Generate a documented starter `hub.toml` with a hashed initial agent credential.
+    Init {
+        #[arg(short, long, default_value = "hub.toml")]
+        output: PathBuf,
+        #[arg(long, default_value = "127.0.0.1:8780")]
+        listen: String,
+        #[arg(long, default_value = "farm.db")]
+        db: PathBuf,
+        #[arg(long)]
+        public_url: Option<String>,
+        #[arg(long)]
+        tailnet_only: bool,
+        #[arg(long)]
+        admin: Option<String>,
+        #[arg(long, default_value = "agent-1")]
+        agent_id: String,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Join (add) a remote hub profile to `~/.config/farm/config.toml`.
+    #[command(visible_alias = "add")]
+    Join(ClientJoinArgs),
+    /// Switch active hub target (`<profile>` or `local`).
+    Use { target: String },
+    /// Switch active hub back to `local`, or delete a saved profile with `--remove`.
+    Leave {
+        name: Option<String>,
+        #[arg(long)]
+        remove: bool,
+    },
+    /// List `local` and all configured remote hub profiles.
+    #[command(visible_alias = "list")]
+    Ls {
+        /// Probe each hub's `/healthz` and `/v1/status` concurrently.
+        #[arg(long)]
+        probe: bool,
+    },
+    /// Print the active resolved hub name, URL, and source.
+    Current,
+    /// Generate hashed API or agent token snippets for `hub.toml`.
+    Token {
+        #[command(subcommand)]
+        action: HubTokenCmd,
+    },
+    /// List connected agents on the active hub (including drain status and device counts).
+    Agents,
+    /// Admin: place an agent in maintenance drain mode (new leases skip it; active leases continue).
+    Drain {
+        id: String,
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Admin: return a drained agent to active lease rotation and wake queued waiters.
+    Undrain { id: String },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum AgentCmd {
+    /// Run the device host agent in the foreground.
+    Run {
+        #[arg(short, long)]
+        config: Option<String>,
+    },
+    /// Join a remote hub as a device host agent (`agent.toml` + `0600` token file + optional service).
+    Join(AgentJoinArgs),
+    /// Uninstall the host agent service and remove `~/.config/farm/agent.toml` (unless `--keep-config`).
+    Leave {
+        #[arg(long)]
+        keep_config: bool,
+    },
+    /// Inspect installation and running status of the host agent user service.
+    Status,
+    /// Install LaunchAgent (macOS) or systemd user unit (Linux) for the host agent.
+    Install {
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+    },
+    /// Remove the host agent LaunchAgent / systemd user unit.
+    Uninstall,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ConfigCmd {
+    /// Print `~/.config/farm/config.toml` with all plaintext tokens masked.
+    Show,
+    /// Print the resolved path to `config.toml`.
+    Path,
+    /// Set a top-level setting (`theme`, `refresh_secs`, `default_minutes`, `current`).
+    Set { key: String, value: String },
+    /// Clear a top-level setting (`theme`, `refresh_secs`, `default_minutes`, `current`).
+    Unset { key: String },
+}
+
 // ---------- structured CLI errors ----------
 
 #[derive(Debug)]
@@ -615,7 +890,7 @@ fn format_secs(secs: i64) -> String {
     if h > 0 { format!("{h}h{m:02}m") } else { format!("{m}m") }
 }
 
-fn print_json<T: serde::Serialize>(val: &T) -> CliResult<()> {
+fn print_json<T: Serialize>(val: &T) -> CliResult<()> {
     let s = serde_json::to_string_pretty(val).map_err(|e| CliError::internal(e.to_string()))?;
     println!("{s}");
     Ok(())
@@ -648,17 +923,27 @@ fn print_lease(l: &LeaseView) {
     }
 }
 
-async fn resolve_client(conn: &Conn) -> CliResult<FarmClient> {
-    if conn.local {
+async fn resolve_client_with_profile(conn: &Conn) -> CliResult<(FarmClient, String)> {
+    let resolved = resolve_target(
+        conn.hub.as_deref(),
+        conn.profile.as_deref(),
+        conn.token.as_deref(),
+        conn.local,
+    )
+    .map_err(|e| CliError::invalid(format!("{e:#}")))?;
+    if resolved.use_local {
         let (url, tok) = local::ensure_started(&local::paths()).await?;
-        return Ok(FarmClient::new(url, Some(tok))?);
+        return Ok((FarmClient::new(url, Some(tok))?, resolved.name));
     }
-    if let Some(url) = resolve_hub(conn.hub.as_deref()) {
-        let tok = resolve_token(conn.token.as_deref(), &url);
-        return Ok(FarmClient::new(url, tok)?);
-    }
-    let (url, tok) = local::ensure_started(&local::paths()).await?;
-    Ok(FarmClient::new(url, Some(tok))?)
+    let Some(url) = resolved.url else {
+        let (url, tok) = local::ensure_started(&local::paths()).await?;
+        return Ok((FarmClient::new(url, Some(tok))?, "local".to_string()));
+    };
+    Ok((FarmClient::new(url, resolved.token)?, resolved.name))
+}
+
+async fn resolve_client(conn: &Conn) -> CliResult<FarmClient> {
+    Ok(resolve_client_with_profile(conn).await?.0)
 }
 
 fn build_lease_request(sel: &LeaseSelectorArgs) -> CliResult<LeaseRequest> {
@@ -873,8 +1158,8 @@ async fn run_inner(conn: Conn, cmd: Cmd) -> CliResult<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Tui(args) => {
-            let client = resolve_client(&conn).await?;
-            Ok(tui::run(client, args).await?)
+            let (client, profile_name) = resolve_client_with_profile(&conn).await?;
+            Ok(tui::run_with_profile(client, profile_name, args).await?)
         }
         Cmd::Mcp => {
             let client = resolve_client(&conn).await?;
@@ -913,8 +1198,16 @@ async fn run_inner(conn: Conn, cmd: Cmd) -> CliResult<ExitCode> {
                     st.queue
                 );
                 for a in &st.agents {
+                    let drain_suffix = if a.drained {
+                        match a.drain_note.as_deref() {
+                            Some(note) if !note.is_empty() => format!("  [DRAINED: {note}]"),
+                            _ => "  [DRAINED]".into(),
+                        }
+                    } else {
+                        String::new()
+                    };
                     println!(
-                        "  agent {}  host={}  ver={}  agent-device={}",
+                        "  agent {}  host={}  ver={}  agent-device={}{drain_suffix}",
                         a.id,
                         a.hostname,
                         a.version.as_deref().unwrap_or("-"),
@@ -1041,6 +1334,24 @@ async fn run_inner(conn: Conn, cmd: Cmd) -> CliResult<ExitCode> {
         Cmd::Simctl { lease, args } => cmd_simctl(&conn, lease.as_deref(), &args).await,
         Cmd::Adb { lease, args } => cmd_adb(&conn, lease.as_deref(), &args).await,
         Cmd::Baseline { action } => cmd_baseline(&conn, action).await,
+        Cmd::Join(args) => Box::pin(cmd_join(&conn, args)).await,
+        Cmd::Leave {
+            name,
+            remove,
+            agent,
+            keep_config,
+        } => {
+            if agent {
+                cmd_agent_leave(keep_config, want_json)
+            } else {
+                cmd_hub_leave(name.as_deref(), remove, want_json)
+            }
+        }
+        Cmd::Use { target } => cmd_hub_use(&target, want_json),
+        Cmd::Hubs { probe } => Box::pin(cmd_hub_ls(&conn, probe)).await,
+        Cmd::Config { action } => cmd_config(&action, want_json),
+        Cmd::Hub(action) => Box::pin(cmd_hub(&conn, action)).await,
+        Cmd::Agent(action) => Box::pin(cmd_agent(&conn, action)).await,
     }
 }
 
@@ -1870,10 +2181,1186 @@ async fn cmd_doctor(fix: bool, purge_orphans: bool, want_json: bool) -> CliResul
     })
 }
 
+// ---------- multi-hub, agent join/leave, and config subcommands ----------
+
+fn load_config_strict() -> CliResult<FarmConfig> {
+    let Some(path) = config_path() else {
+        return Ok(FarmConfig::default());
+    };
+    load_config_from(&path).map_err(|e| CliError::invalid(format!("{e:#}")))
+}
+
+fn read_token_from_stdin() -> CliResult<String> {
+    let mut raw = String::new();
+    std::io::stdin()
+        .read_to_string(&mut raw)
+        .map_err(|e| CliError::internal(format!("read token from stdin: {e}")))?;
+    let trimmed = raw.trim().to_string();
+    if trimmed.is_empty() {
+        return Err(CliError::invalid("stdin token is empty"));
+    }
+    Ok(trimmed)
+}
+
+fn detect_hostname() -> String {
+    if let Ok(out) = std::process::Command::new("hostname")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        && out.status.success()
+    {
+        let h = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !h.is_empty() {
+            return h;
+        }
+    }
+    std::env::var("HOSTNAME")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "agent".to_string())
+}
+
+fn profile_auth_kind(p: &HubProfile) -> &'static str {
+    if p.token_file.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+        "token-file"
+    } else if p.token_command.as_ref().is_some_and(|c| !c.is_empty()) {
+        "token-cmd"
+    } else if p.token.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+        "token"
+    } else {
+        "tailscale"
+    }
+}
+
+fn hub_source_label(source: &HubSource) -> String {
+    match source {
+        HubSource::Flag => "flag (--hub)".into(),
+        HubSource::Env => "env (FARM_HUB)".into(),
+        HubSource::Profile(name) => format!("profile ({name})"),
+        HubSource::LegacyConfig => "config (legacy hub)".into(),
+        HubSource::Local => "local daemon".into(),
+    }
+}
+
+fn validate_agent_hub_url(raw: &str) -> CliResult<String> {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("wss://")
+        .or_else(|| trimmed.strip_prefix("WSS://"))
+    {
+        normalize_hub_url(&format!("https://{rest}")).map_err(|e| CliError::invalid(format!("{e:#}")))?;
+        return Ok(trimmed.to_string());
+    }
+    if let Some(rest) = trimmed.strip_prefix("ws://").or_else(|| trimmed.strip_prefix("WS://")) {
+        normalize_hub_url(&format!("http://{rest}")).map_err(|e| CliError::invalid(format!("{e:#}")))?;
+        return Ok(trimmed.to_string());
+    }
+    normalize_hub_url(trimmed).map_err(|e| CliError::invalid(format!("{e:#}")))
+}
+
+fn toml_quote(s: &str) -> String {
+    toml::Value::String(s.to_string()).to_string()
+}
+
+fn profile_not_found(name: &str) -> CliError {
+    CliError {
+        code: "PROFILE_NOT_FOUND".into(),
+        message: format!("unknown hub profile `{name}`"),
+        hint: Some("run `farm hub ls` to list configured profiles or `farm join <url>` to add one".into()),
+        exit_code: 10,
+    }
+}
+
+async fn cmd_join(conn: &Conn, args: JoinArgs) -> CliResult<ExitCode> {
+    if args.as_agent {
+        let agent_args = AgentJoinArgs {
+            url: args.client.url,
+            id: args.id.or(args.client.name),
+            token_file: args.client.token_file,
+            token_command: args.client.token_command,
+            token_stdin: args.client.token_stdin,
+            android: args.android,
+            no_android: args.no_android,
+            android_emu: args.android_emu,
+            ios: args.ios,
+            ios_sim: args.ios_sim,
+            output: args.output,
+            install: args.install,
+            dry_run: args.dry_run,
+        };
+        return cmd_agent_join(conn, agent_args);
+    }
+    cmd_hub_join(conn, args.client).await
+}
+
+async fn cmd_hub(conn: &Conn, action: HubCmd) -> CliResult<ExitCode> {
+    let want_json = conn.json;
+    match action {
+        HubCmd::Serve { config } => {
+            crate::hub::run(&config).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        HubCmd::Init {
+            output,
+            listen,
+            db,
+            public_url,
+            tailnet_only,
+            admin,
+            agent_id,
+            force,
+        } => cmd_hub_init(
+            &HubInitArgs {
+                output,
+                listen,
+                db,
+                public_url,
+                tailnet_only,
+                admin,
+                agent_id,
+                force,
+            },
+            want_json,
+        ),
+        HubCmd::Join(args) => cmd_hub_join(conn, args).await,
+        HubCmd::Use { target } => cmd_hub_use(&target, want_json),
+        HubCmd::Leave { name, remove } => cmd_hub_leave(name.as_deref(), remove, want_json),
+        HubCmd::Ls { probe } => cmd_hub_ls(conn, probe).await,
+        HubCmd::Current => cmd_hub_current(conn),
+        HubCmd::Token { action } => cmd_hub_token(&action, want_json),
+        HubCmd::Agents => cmd_hub_agents(conn).await,
+        HubCmd::Drain { id, note } => cmd_hub_drain(conn, &id, note.as_deref()).await,
+        HubCmd::Undrain { id } => cmd_hub_undrain(conn, &id).await,
+    }
+}
+
+struct HubInitArgs {
+    output: PathBuf,
+    listen: String,
+    db: PathBuf,
+    public_url: Option<String>,
+    tailnet_only: bool,
+    admin: Option<String>,
+    agent_id: String,
+    force: bool,
+}
+
+fn cmd_hub_init(args: &HubInitArgs, want_json: bool) -> CliResult<ExitCode> {
+    if args.output.exists() && !args.force {
+        return Err(CliError::invalid(format!(
+            "{} already exists (pass --force to overwrite)",
+            args.output.display()
+        )));
+    }
+    let agent_id = args.agent_id.trim();
+    if agent_id.is_empty() {
+        return Err(CliError::invalid("agent id cannot be empty"));
+    }
+    let raw_token = crate::util::token(32);
+    let token_sha256 = crate::util::sha256_hex(&raw_token);
+    let rendered = local::render_hub_config_toml(
+        &args.listen,
+        &args.db,
+        args.public_url.as_deref(),
+        args.tailnet_only,
+        args.admin.as_deref(),
+        Some(agent_id),
+        Some(&token_sha256),
+    );
+    if let Some(parent) = args.output.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| CliError::internal(format!("create {}: {e}", parent.display())))?;
+    }
+    std::fs::write(&args.output, &rendered)
+        .map_err(|e| CliError::internal(format!("write {}: {e}", args.output.display())))?;
+
+    if want_json {
+        print_json(&json!({
+            "config_path": args.output.display().to_string(),
+            "listen": args.listen,
+            "db": args.db.display().to_string(),
+            "public_url": args.public_url,
+            "tailnet_only": args.tailnet_only,
+            "agent_id": agent_id,
+            "agent_token": raw_token,
+            "agent_token_sha256": token_sha256,
+        }))?;
+    } else {
+        let join_url = args
+            .public_url
+            .as_deref()
+            .map_or_else(|| format!("http://{}", args.listen), str::to_string);
+        println!("wrote {}", args.output.display());
+        println!("  initial agent id:    {agent_id}");
+        println!("  initial agent token: {raw_token}");
+        println!("  (save this token now — only its SHA-256 hash is stored in hub.toml)");
+        println!("\nnext steps:");
+        println!("  farm hub serve --config {}", args.output.display());
+        println!("  printf '%s\\n' '<token>' | farm agent join {join_url} --id {agent_id} --token-stdin --install");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn cmd_hub_join(conn: &Conn, args: ClientJoinArgs) -> CliResult<ExitCode> {
+    let url = normalize_hub_url(&args.url).map_err(|e| CliError::invalid(format!("{e:#}")))?;
+    let alias = if let Some(name) = args.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        validate_hub_name(name).map_err(|e| CliError::invalid(format!("{e:#}")))?;
+        name.to_string()
+    } else {
+        let derived = derive_hub_name(&url);
+        validate_hub_name(&derived).map_err(|e| CliError::invalid(format!("{e:#}")))?;
+        derived
+    };
+
+    let (token, token_file, token_command) = if let Some(tf) = args.token_file.filter(|s| !s.trim().is_empty()) {
+        (None, Some(tf), None)
+    } else if let Some(cmd) = args.token_command.filter(|c| !c.is_empty()) {
+        (None, None, Some(cmd))
+    } else if args.token_stdin {
+        (Some(read_token_from_stdin()?), None, None)
+    } else if let Some(tok) = conn.token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        (Some(tok.to_string()), None, None)
+    } else {
+        (None, None, None)
+    };
+
+    let profile = HubProfile {
+        url: url.clone(),
+        token,
+        token_file,
+        token_command,
+        label: args.label.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+    };
+    let auth_kind = profile_auth_kind(&profile);
+
+    let verified_whoami = if args.no_verify {
+        None
+    } else {
+        let mut probe_cfg = FarmConfig::default();
+        probe_cfg.hubs.insert(alias.clone(), profile.clone());
+        let local_dir = local_state_dir();
+        let resolved = resolve_target_with(
+            &probe_cfg,
+            None,
+            Some(&alias),
+            None,
+            false,
+            None,
+            None,
+            None,
+            local_dir.as_deref(),
+        )
+        .map_err(|e| CliError::invalid(format!("{e:#}")))?;
+        let client = FarmClient::new(url.clone(), resolved.token)?;
+        if let Err(mut e) = client.healthz().await {
+            if e.hint.is_none() {
+                e.hint = Some("verify the hub URL or pass --no-verify to save offline".into());
+            }
+            return Err(e.into());
+        }
+        match client.whoami().await {
+            Ok(w) => Some(w),
+            Err(mut e) => {
+                if e.hint.is_none() {
+                    e.hint = Some("provide --token/--token-file/--token-command or pass --no-verify".into());
+                }
+                return Err(e.into());
+            }
+        }
+    };
+
+    let mut cfg = load_config_strict()?;
+    cfg.hubs.insert(alias.clone(), profile);
+    if !args.no_use {
+        cfg.current = Some(alias.clone());
+    }
+    let saved_path = save_config(&cfg)?;
+
+    if conn.json {
+        print_json(&json!({
+            "name": alias,
+            "url": url,
+            "active": !args.no_use,
+            "auth": auth_kind,
+            "verified": !args.no_verify,
+            "whoami": verified_whoami,
+            "config_path": saved_path.display().to_string(),
+        }))?;
+    } else {
+        let active_tag = if args.no_use { "" } else { "  [active]" };
+        println!("joined hub {alias} ({url})  auth={auth_kind}{active_tag}");
+        if let Some(w) = &verified_whoami {
+            println!("  authenticated as {} ({}, admin={})", w.principal, w.kind, w.admin);
+        }
+        println!("  saved: {}", saved_path.display());
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_hub_use(target: &str, want_json: bool) -> CliResult<ExitCode> {
+    let target = target.trim();
+    if target.is_empty() {
+        return Err(CliError::invalid(
+            "hub target cannot be empty (use a profile name or `local`)",
+        ));
+    }
+    let mut cfg = load_config_strict()?;
+    if target.eq_ignore_ascii_case("local") {
+        cfg.current = Some("local".into());
+        let saved = save_config(&cfg)?;
+        if want_json {
+            print_json(&json!({
+                "current": "local",
+                "use_local": true,
+                "config_path": saved.display().to_string(),
+            }))?;
+        } else {
+            println!("switched active hub to local");
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let Some(prof) = cfg.hubs.get(target) else {
+        return Err(profile_not_found(target));
+    };
+    let url = prof.url.clone();
+    cfg.current = Some(target.to_string());
+    let saved = save_config(&cfg)?;
+    if want_json {
+        print_json(&json!({
+            "current": target,
+            "url": url,
+            "use_local": false,
+            "config_path": saved.display().to_string(),
+        }))?;
+    } else {
+        println!("switched active hub to {target} ({url})");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_hub_leave(name: Option<&str>, remove: bool, want_json: bool) -> CliResult<ExitCode> {
+    let mut cfg = load_config_strict()?;
+    if remove {
+        let target = if let Some(n) = name.map(str::trim).filter(|s| !s.is_empty()) {
+            n.to_string()
+        } else {
+            let curr = active_profile_name(&cfg);
+            if curr == "local" || !cfg.hubs.contains_key(&curr) {
+                return Err(CliError::invalid(
+                    "no active remote hub profile to remove; specify `<name> --remove`",
+                ));
+            }
+            curr
+        };
+        if target.eq_ignore_ascii_case("local") {
+            return Err(CliError::invalid("cannot remove the built-in `local` target"));
+        }
+        if cfg.hubs.remove(&target).is_none() {
+            return Err(profile_not_found(&target));
+        }
+        if cfg.current.as_deref() == Some(target.as_str()) {
+            cfg.current = Some("local".into());
+        }
+        let saved = save_config(&cfg)?;
+        let current = active_profile_name(&cfg);
+        if want_json {
+            print_json(&json!({
+                "removed": target,
+                "current": current,
+                "config_path": saved.display().to_string(),
+            }))?;
+        } else {
+            println!("removed hub profile `{target}` (active: {current})");
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let left = if let Some(n) = name.map(str::trim).filter(|s| !s.is_empty()) {
+        if !n.eq_ignore_ascii_case("local") && !cfg.hubs.contains_key(n) {
+            return Err(profile_not_found(n));
+        }
+        n.to_string()
+    } else {
+        active_profile_name(&cfg)
+    };
+    cfg.current = Some("local".into());
+    let saved = save_config(&cfg)?;
+    if want_json {
+        print_json(&json!({
+            "left": left,
+            "removed": false,
+            "current": "local",
+            "config_path": saved.display().to_string(),
+        }))?;
+    } else if left == "local" {
+        println!("already using local daemon");
+    } else {
+        println!("left hub `{left}` -> active hub is now local (profile kept; pass `--remove` to delete)");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+#[derive(Serialize)]
+struct HubProbeInfo {
+    reachable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agents: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    devices: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+#[derive(Serialize)]
+struct HubListRow {
+    name: String,
+    active: bool,
+    is_local: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    url: Option<String>,
+    auth: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    probe: Option<HubProbeInfo>,
+}
+
+async fn probe_one_hub(url: Option<String>, token: Option<String>, is_local: bool) -> HubProbeInfo {
+    let Some(base) = url else {
+        return HubProbeInfo {
+            reachable: false,
+            version: None,
+            agents: None,
+            devices: None,
+            error: Some(if is_local {
+                "daemon stopped".into()
+            } else {
+                "no URL configured".into()
+            }),
+        };
+    };
+    let client = match FarmClient::new(base, token) {
+        Ok(c) => c,
+        Err(e) => {
+            return HubProbeInfo {
+                reachable: false,
+                version: None,
+                agents: None,
+                devices: None,
+                error: Some(e.message),
+            };
+        }
+    };
+    let res = tokio::time::timeout(Duration::from_secs(4), async {
+        if let Err(e) = client.healthz().await {
+            return HubProbeInfo {
+                reachable: false,
+                version: None,
+                agents: None,
+                devices: None,
+                error: Some(e.message),
+            };
+        }
+        match client.status().await {
+            Ok(st) => {
+                let devices = client.devices().await.ok().as_ref().map(Vec::len);
+                HubProbeInfo {
+                    reachable: true,
+                    version: Some(st.version),
+                    agents: Some(st.agents.len()),
+                    devices,
+                    error: None,
+                }
+            }
+            Err(e) => HubProbeInfo {
+                reachable: true,
+                version: None,
+                agents: None,
+                devices: None,
+                error: Some(e.message),
+            },
+        }
+    })
+    .await;
+    res.unwrap_or_else(|_| HubProbeInfo {
+        reachable: false,
+        version: None,
+        agents: None,
+        devices: None,
+        error: Some("timeout".into()),
+    })
+}
+
+async fn cmd_hub_ls(conn: &Conn, probe: bool) -> CliResult<ExitCode> {
+    let cfg = load_config_strict()?;
+    let local_dir = local_state_dir();
+    let active_name = resolve_target(
+        conn.hub.as_deref(),
+        conn.profile.as_deref(),
+        conn.token.as_deref(),
+        conn.local,
+    )
+    .map_or_else(|_| active_profile_name(&cfg), |r| r.name);
+
+    let local_resolved = resolve_target_with(
+        &cfg,
+        None,
+        Some("local"),
+        None,
+        true,
+        None,
+        None,
+        None,
+        local_dir.as_deref(),
+    )
+    .ok();
+    let local_url = local_resolved.as_ref().and_then(|r| r.url.clone());
+    let local_tok = local_resolved.and_then(|r| r.token);
+
+    let mut entries: Vec<(HubListRow, Option<String>)> = Vec::with_capacity(cfg.hubs.len() + 1);
+    entries.push((
+        HubListRow {
+            name: "local".into(),
+            active: active_name == "local",
+            is_local: true,
+            url: local_url,
+            auth: "local".into(),
+            label: Some("local embedded daemon".into()),
+            probe: None,
+        },
+        local_tok,
+    ));
+
+    for (name, prof) in &cfg.hubs {
+        let tok = resolve_target_with(
+            &cfg,
+            None,
+            Some(name),
+            None,
+            false,
+            None,
+            None,
+            None,
+            local_dir.as_deref(),
+        )
+        .ok()
+        .and_then(|r| r.token);
+        entries.push((
+            HubListRow {
+                name: name.clone(),
+                active: active_name == *name,
+                is_local: false,
+                url: Some(prof.url.clone()),
+                auth: profile_auth_kind(prof).into(),
+                label: prof.label.clone(),
+                probe: None,
+            },
+            tok,
+        ));
+    }
+
+    if probe {
+        let futs: Vec<_> = entries
+            .iter()
+            .map(|(row, tok)| probe_one_hub(row.url.clone(), tok.clone(), row.is_local))
+            .collect();
+        let results = join_all(futs).await;
+        for ((row, _), p) in entries.iter_mut().zip(results) {
+            row.probe = Some(p);
+        }
+    }
+
+    let rows: Vec<HubListRow> = entries.into_iter().map(|(r, _)| r).collect();
+    if conn.json {
+        print_json(&rows)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    if probe {
+        println!(
+            "  {:<18} {:<34} {:<10} {:<12} {:<8} {:<7} DEVICES",
+            "NAME", "URL", "AUTH", "STATUS", "VERSION", "AGENTS"
+        );
+        for r in &rows {
+            let mark = if r.active { "*" } else { " " };
+            let url = r.url.as_deref().unwrap_or("(auto-start)");
+            let (st, ver, ag, dev) = match &r.probe {
+                Some(p) if p.reachable && p.error.is_none() => (
+                    "online".to_string(),
+                    p.version.as_deref().unwrap_or("-").to_string(),
+                    p.agents.map_or_else(|| "-".into(), |n| n.to_string()),
+                    p.devices.map_or_else(|| "-".into(), |n| n.to_string()),
+                ),
+                Some(p) if p.reachable => (
+                    format!("auth ({})", p.error.as_deref().unwrap_or("error")),
+                    "-".into(),
+                    "-".into(),
+                    "-".into(),
+                ),
+                Some(p) => (
+                    p.error.as_deref().unwrap_or("offline").to_string(),
+                    "-".into(),
+                    "-".into(),
+                    "-".into(),
+                ),
+                None => ("-".into(), "-".into(), "-".into(), "-".into()),
+            };
+            println!(
+                "{mark} {:<18} {url:<34} {:<10} {st:<12} {ver:<8} {ag:<7} {dev}",
+                r.name, r.auth
+            );
+        }
+    } else {
+        println!("  {:<18} {:<38} {:<12} LABEL", "NAME", "URL", "AUTH");
+        for r in &rows {
+            let mark = if r.active { "*" } else { " " };
+            let url = r.url.as_deref().unwrap_or("(auto-start)");
+            println!(
+                "{mark} {:<18} {url:<38} {:<12} {}",
+                r.name,
+                r.auth,
+                r.label.as_deref().unwrap_or("")
+            );
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_hub_current(conn: &Conn) -> CliResult<ExitCode> {
+    let resolved = resolve_target(
+        conn.hub.as_deref(),
+        conn.profile.as_deref(),
+        conn.token.as_deref(),
+        conn.local,
+    )
+    .map_err(|e| CliError::invalid(format!("{e:#}")))?;
+    if conn.json {
+        print_json(&json!({
+            "name": resolved.name,
+            "url": resolved.url,
+            "source": resolved.source,
+            "use_local": resolved.use_local,
+            "has_token": resolved.token.is_some(),
+        }))?;
+    } else {
+        let url_disp = resolved.url.as_deref().unwrap_or("(auto-start local daemon)");
+        println!(
+            "{}  url={url_disp}  source={}",
+            resolved.name,
+            hub_source_label(&resolved.source)
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_hub_token(action: &HubTokenCmd, want_json: bool) -> CliResult<ExitCode> {
+    let HubTokenCmd::Create {
+        name,
+        kind,
+        max_leases,
+        max_minutes,
+    } = action;
+    let clean_name = name.trim();
+    if clean_name.is_empty() {
+        return Err(CliError::invalid("token name cannot be empty"));
+    }
+    let kind_low = kind.trim().to_ascii_lowercase();
+    if !matches!(kind_low.as_str(), "user" | "admin" | "ci" | "agent") {
+        return Err(CliError::invalid(format!(
+            "unknown token kind `{kind}` (expected user, admin, ci, or agent)"
+        )));
+    }
+    let raw_token = crate::util::token(32);
+    let sha256 = crate::util::sha256_hex(&raw_token);
+
+    let mut snippet = String::new();
+    if kind_low == "agent" {
+        let _ = writeln!(snippet, "[[agent]]");
+        let _ = writeln!(snippet, "id = {}", toml_quote(clean_name));
+        let _ = writeln!(snippet, "token_sha256 = {}", toml_quote(&sha256));
+    } else {
+        let is_admin = kind_low == "admin";
+        let _ = writeln!(snippet, "[[token]]");
+        let _ = writeln!(snippet, "name = {}", toml_quote(clean_name));
+        let _ = writeln!(snippet, "sha256 = {}", toml_quote(&sha256));
+        let _ = writeln!(snippet, "admin = {is_admin}");
+        let _ = writeln!(snippet, "role = {}", toml_quote(&kind_low));
+        if let Some(ml) = max_leases {
+            let _ = writeln!(snippet, "max_leases = {ml}");
+        }
+        if let Some(mm) = max_minutes {
+            let _ = writeln!(snippet, "max_minutes = {mm}");
+        }
+    }
+
+    if want_json {
+        print_json(&json!({
+            "name": clean_name,
+            "kind": kind_low,
+            "token": raw_token,
+            "sha256": sha256,
+            "toml": snippet,
+        }))?;
+    } else {
+        println!("token (save now — never stored in plaintext):");
+        println!("  {raw_token}");
+        println!("sha256:");
+        println!("  {sha256}");
+        println!("\nAdd to hub.toml:\n{snippet}");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn cmd_hub_agents(conn: &Conn) -> CliResult<ExitCode> {
+    let client = resolve_client(conn).await?;
+    let st = client.status().await?;
+    let devs = client.devices().await.unwrap_or_default();
+
+    if conn.json {
+        let items: Vec<_> = st
+            .agents
+            .iter()
+            .map(|a| {
+                let total = devs.iter().filter(|d| d.agent == a.id).count();
+                let online = devs.iter().filter(|d| d.agent == a.id && d.online).count();
+                json!({
+                    "id": a.id,
+                    "hostname": a.hostname,
+                    "version": a.version,
+                    "agent_device_version": a.agent_device_version,
+                    "capabilities": a.capabilities,
+                    "drained": a.drained,
+                    "drain_note": a.drain_note,
+                    "devices": total,
+                    "online_devices": online,
+                })
+            })
+            .collect();
+        print_json(&items)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    if st.agents.is_empty() {
+        println!("no agents connected");
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    println!(
+        "{:<18} {:<24} {:<8} {:<10} {:<9} {:<24} STATUS",
+        "AGENT", "HOSTNAME", "VERSION", "AGENT-DEV", "DEVICES", "CAPABILITIES"
+    );
+    for a in &st.agents {
+        let total = devs.iter().filter(|d| d.agent == a.id).count();
+        let online = devs.iter().filter(|d| d.agent == a.id && d.online).count();
+        let mut caps = Vec::new();
+        if a.capabilities.adb {
+            caps.push("adb");
+        }
+        if a.capabilities.agent_device {
+            caps.push("ad");
+        }
+        if a.capabilities.stream {
+            caps.push("stream");
+        }
+        if a.capabilities.mjpeg {
+            caps.push("mjpeg");
+        }
+        if a.capabilities.screenshot {
+            caps.push("shot");
+        }
+        let caps_str = if caps.is_empty() {
+            "-".to_string()
+        } else {
+            caps.join(",")
+        };
+        let status = if a.drained {
+            match a.drain_note.as_deref() {
+                Some(note) if !note.is_empty() => format!("DRAINED ({note})"),
+                _ => "DRAINED".into(),
+            }
+        } else {
+            "active".into()
+        };
+        println!(
+            "{:<18} {:<24} {:<8} {:<10} {:<9} {caps_str:<24} {status}",
+            a.id,
+            a.hostname.chars().take(24).collect::<String>(),
+            a.version.as_deref().unwrap_or("-"),
+            a.agent_device_version.as_deref().unwrap_or("-"),
+            format!("{online}/{total}"),
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn cmd_hub_drain(conn: &Conn, id: &str, note: Option<&str>) -> CliResult<ExitCode> {
+    let client = resolve_client(conn).await?;
+    client.drain_agent(id, note).await?;
+    if conn.json {
+        print_json(&json!({ "ok": true, "agent": id, "drained": true, "note": note }))?;
+    } else if let Some(n) = note.filter(|s| !s.trim().is_empty()) {
+        println!("drained agent `{id}` ({n})");
+    } else {
+        println!("drained agent `{id}`");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn cmd_hub_undrain(conn: &Conn, id: &str) -> CliResult<ExitCode> {
+    let client = resolve_client(conn).await?;
+    client.undrain_agent(id).await?;
+    if conn.json {
+        print_json(&json!({ "ok": true, "agent": id, "drained": false }))?;
+    } else {
+        println!("undrained agent `{id}`");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn cmd_agent(conn: &Conn, action: AgentCmd) -> CliResult<ExitCode> {
+    let want_json = conn.json;
+    match action {
+        AgentCmd::Run { config } => {
+            let cfg_path = match config {
+                Some(c) => c,
+                None => match local::agent_config_path() {
+                    Ok(p) if p.exists() => p.display().to_string(),
+                    _ => "/etc/farm/agent.toml".to_string(),
+                },
+            };
+            crate::agent::run(&cfg_path).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        AgentCmd::Join(args) => cmd_agent_join(conn, args),
+        AgentCmd::Leave { keep_config } => cmd_agent_leave(keep_config, want_json),
+        AgentCmd::Status => cmd_agent_status(want_json),
+        AgentCmd::Install { config } => cmd_agent_install(config, want_json),
+        AgentCmd::Uninstall => cmd_agent_uninstall(want_json),
+    }
+}
+
+fn cmd_agent_join(conn: &Conn, args: AgentJoinArgs) -> CliResult<ExitCode> {
+    let hub_url = validate_agent_hub_url(&args.url)?;
+    let agent_id = args
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(detect_hostname, str::to_string);
+
+    let explicit_drivers = args.android || args.android_emu || args.ios || args.ios_sim;
+    let (enable_android, enable_android_emu, enable_ios, enable_ios_sim) = if explicit_drivers {
+        (
+            args.android && !args.no_android,
+            args.android_emu,
+            args.ios,
+            args.ios_sim,
+        )
+    } else {
+        (
+            !args.no_android,
+            !args.no_android,
+            cfg!(target_os = "macos"),
+            cfg!(target_os = "macos"),
+        )
+    };
+
+    let (token_file_path, token_command) = if let Some(tf) = args.token_file.filter(|s| !s.trim().is_empty()) {
+        (Some(PathBuf::from(tf)), None)
+    } else if let Some(cmd) = args.token_command.filter(|c| !c.is_empty()) {
+        (None, Some(cmd))
+    } else if args.token_stdin {
+        let raw = read_token_from_stdin()?;
+        if args.dry_run {
+            let preview = crate::util::config_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join("tokens")
+                .join(format!("agent-{agent_id}.token"));
+            (Some(preview), None)
+        } else {
+            (Some(local::write_agent_token_file(&agent_id, &raw)?), None)
+        }
+    } else if let Some(raw) = conn.token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if args.dry_run {
+            let preview = crate::util::config_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join("tokens")
+                .join(format!("agent-{agent_id}.token"));
+            (Some(preview), None)
+        } else {
+            (Some(local::write_agent_token_file(&agent_id, raw)?), None)
+        }
+    } else if args.dry_run {
+        (None, None)
+    } else {
+        return Err(CliError::invalid(
+            "agent join requires --token-file, --token-command, --token-stdin, or --token",
+        ));
+    };
+
+    let out_path = match args.output {
+        Some(p) => p,
+        None => local::agent_config_path()?,
+    };
+    let rendered = local::render_agent_config_toml(
+        &hub_url,
+        &agent_id,
+        token_file_path.as_deref(),
+        token_command.as_deref(),
+        enable_android,
+        enable_android_emu,
+        enable_ios,
+        enable_ios_sim,
+    );
+
+    if args.dry_run {
+        if conn.json {
+            print_json(&json!({
+                "dry_run": true,
+                "agent_id": agent_id,
+                "config_path": out_path.display().to_string(),
+                "token_file": token_file_path.as_ref().map(|p| p.display().to_string()),
+                "install": args.install,
+                "toml": rendered,
+            }))?;
+        } else {
+            println!("# dry-run: would write {}\n{rendered}", out_path.display());
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| CliError::internal(format!("create {}: {e}", parent.display())))?;
+    }
+    std::fs::write(&out_path, &rendered)
+        .map_err(|e| CliError::internal(format!("write {}: {e}", out_path.display())))?;
+
+    let service_path = if args.install {
+        Some(local::install_agent_service(&out_path)?)
+    } else {
+        None
+    };
+
+    if conn.json {
+        print_json(&json!({
+            "agent_id": agent_id,
+            "config_path": out_path.display().to_string(),
+            "token_file": token_file_path.as_ref().map(|p| p.display().to_string()),
+            "service_path": service_path.as_ref().map(|p| p.display().to_string()),
+        }))?;
+    } else {
+        println!("wrote agent config: {}", out_path.display());
+        if let Some(tf) = &token_file_path {
+            println!("  token file: {}", tf.display());
+        }
+        if let Some(svc) = &service_path {
+            println!("  installed service: {}", svc.display());
+        } else {
+            println!("  run in foreground: farm agent run --config {}", out_path.display());
+            println!(
+                "  or install service: farm agent install --config {}",
+                out_path.display()
+            );
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_agent_leave(keep_config: bool, want_json: bool) -> CliResult<ExitCode> {
+    let service_removed = local::uninstall_agent_service()?;
+    let cfg_path = local::agent_config_path()?;
+    let config_removed = if !keep_config && cfg_path.exists() {
+        std::fs::remove_file(&cfg_path)
+            .map_err(|e| CliError::internal(format!("remove {}: {e}", cfg_path.display())))?;
+        true
+    } else {
+        false
+    };
+    if want_json {
+        print_json(&json!({
+            "service_removed": service_removed,
+            "config_removed": config_removed,
+            "config_path": cfg_path.display().to_string(),
+        }))?;
+    } else {
+        println!("agent leave complete: service_removed={service_removed}  config_removed={config_removed}");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_agent_status(want_json: bool) -> CliResult<ExitCode> {
+    let st = local::agent_service_status();
+    if want_json {
+        print_json(&st)?;
+    } else {
+        println!(
+            "installed={}  running={}  pid={}  config={}  service={}",
+            st.installed,
+            st.running,
+            st.pid.map_or_else(|| "-".into(), |p| p.to_string()),
+            st.config_path.as_deref().unwrap_or("-"),
+            st.service_path.as_deref().unwrap_or("-"),
+        );
+        if let Some(log) = &st.log_file {
+            println!("  log={log}");
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_agent_install(config: Option<PathBuf>, want_json: bool) -> CliResult<ExitCode> {
+    let cfg_path = match config {
+        Some(p) => p,
+        None => local::agent_config_path()?,
+    };
+    if !cfg_path.exists() {
+        return Err(CliError::invalid(format!(
+            "agent config {} does not exist (run `farm agent join` first)",
+            cfg_path.display()
+        )));
+    }
+    let svc = local::install_agent_service(&cfg_path)?;
+    if want_json {
+        print_json(&json!({
+            "installed": svc.display().to_string(),
+            "config": cfg_path.display().to_string(),
+        }))?;
+    } else {
+        println!("installed host agent service: {}", svc.display());
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_agent_uninstall(want_json: bool) -> CliResult<ExitCode> {
+    let removed = local::uninstall_agent_service()?;
+    if want_json {
+        print_json(&json!({ "removed": removed }))?;
+    } else if removed {
+        println!("uninstalled host agent service");
+    } else {
+        println!("no host agent service installed");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_config(action: &ConfigCmd, want_json: bool) -> CliResult<ExitCode> {
+    match action {
+        ConfigCmd::Show => {
+            let cfg = load_config_strict()?;
+            let masked = masked_config_json(&cfg);
+            if want_json {
+                print_json(&masked)?;
+            } else {
+                if let Some(p) = config_path() {
+                    println!("# {}", p.display());
+                }
+                let pretty = serde_json::to_string_pretty(&masked).map_err(|e| CliError::internal(e.to_string()))?;
+                println!("{pretty}");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        ConfigCmd::Path => {
+            let p = config_path()
+                .ok_or_else(|| CliError::internal("cannot determine config path (HOME/XDG_CONFIG_HOME not set)"))?;
+            if want_json {
+                print_json(&json!({ "path": p.display().to_string(), "exists": p.exists() }))?;
+            } else {
+                println!("{}", p.display());
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        ConfigCmd::Set { key, value } => {
+            let mut cfg = load_config_strict()?;
+            let val = value.trim();
+            match key.trim() {
+                "theme" => {
+                    let low = val.to_ascii_lowercase();
+                    if !matches!(low.as_str(), "dark" | "light" | "auto") {
+                        return Err(CliError::invalid(format!(
+                            "invalid theme `{value}` (expected dark, light, or auto)"
+                        )));
+                    }
+                    cfg.theme = Some(low);
+                }
+                "refresh_secs" => {
+                    let secs: u64 =
+                        val.parse().ok().filter(|n| *n >= 1).ok_or_else(|| {
+                            CliError::invalid(format!("invalid refresh_secs `{value}` (expected >= 1)"))
+                        })?;
+                    cfg.refresh_secs = Some(secs);
+                }
+                "default_minutes" => {
+                    let mins: u32 = val.parse().ok().filter(|n| *n >= 1).ok_or_else(|| {
+                        CliError::invalid(format!("invalid default_minutes `{value}` (expected >= 1)"))
+                    })?;
+                    cfg.default_minutes = Some(mins);
+                }
+                "current" => {
+                    if !val.eq_ignore_ascii_case("local") && !cfg.hubs.contains_key(val) {
+                        return Err(profile_not_found(val));
+                    }
+                    cfg.current = Some(if val.eq_ignore_ascii_case("local") {
+                        "local".to_string()
+                    } else {
+                        val.to_string()
+                    });
+                }
+                other => {
+                    return Err(CliError::invalid(format!(
+                        "unknown config key `{other}` (supported: theme, refresh_secs, default_minutes, current)"
+                    )));
+                }
+            }
+            let saved = save_config(&cfg)?;
+            if want_json {
+                print_json(&json!({
+                    "key": key.trim(),
+                    "value": val,
+                    "config_path": saved.display().to_string(),
+                }))?;
+            } else {
+                println!("set {} = {val}", key.trim());
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        ConfigCmd::Unset { key } => {
+            let mut cfg = load_config_strict()?;
+            match key.trim() {
+                "theme" => cfg.theme = None,
+                "refresh_secs" => cfg.refresh_secs = None,
+                "default_minutes" => cfg.default_minutes = None,
+                "current" => cfg.current = None,
+                other => {
+                    return Err(CliError::invalid(format!(
+                        "unknown config key `{other}` (supported: theme, refresh_secs, default_minutes, current)"
+                    )));
+                }
+            }
+            let saved = save_config(&cfg)?;
+            if want_json {
+                print_json(&json!({
+                    "unset": key.trim(),
+                    "config_path": saved.display().to_string(),
+                }))?;
+            } else {
+                println!("unset {}", key.trim());
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::Parser;
+    use clap::{CommandFactory as _, Parser};
 
     #[derive(Parser)]
     struct TestCli {
@@ -1883,11 +3370,165 @@ mod tests {
         cmd: Cmd,
     }
 
+    #[derive(Parser)]
+    struct FullCli {
+        #[command(flatten)]
+        _conn: Conn,
+        #[command(subcommand)]
+        top: TestTop,
+    }
+
+    #[derive(Subcommand)]
+    enum TestTop {
+        #[command(args_conflicts_with_subcommands = true)]
+        Hub {
+            #[arg(short, long)]
+            config: Option<String>,
+            #[command(subcommand)]
+            action: Option<HubCmd>,
+        },
+        #[command(args_conflicts_with_subcommands = true)]
+        Agent {
+            #[arg(short, long)]
+            config: Option<String>,
+            #[command(subcommand)]
+            action: Option<AgentCmd>,
+        },
+        #[command(flatten)]
+        Client(Box<Cmd>),
+    }
+
     fn parse_args(argv: &[&str]) -> Cmd {
         match TestCli::try_parse_from(argv) {
             Ok(parsed) => parsed.cmd,
             Err(e) => panic!("failed to parse {argv:?}: {e}"),
         }
+    }
+
+    #[test]
+    fn cli_command_tree_has_no_clap_conflicts() {
+        TestCli::command().debug_assert();
+        FullCli::command().debug_assert();
+    }
+
+    #[test]
+    fn multi_hub_and_agent_subcommands_parse_cleanly() {
+        // Backwards-compatible hub & agent --config forms
+        let parsed = FullCli::try_parse_from(["farm", "hub", "--config", "/etc/farm/hub.toml"]).unwrap();
+        assert!(matches!(
+            parsed.top,
+            TestTop::Hub {
+                config: Some(ref c),
+                action: None
+            } if c == "/etc/farm/hub.toml"
+        ));
+        let parsed = FullCli::try_parse_from(["farm", "agent", "--config", "/etc/farm/agent.toml"]).unwrap();
+        assert!(matches!(
+            parsed.top,
+            TestTop::Agent {
+                config: Some(ref c),
+                action: None
+            } if c == "/etc/farm/agent.toml"
+        ));
+
+        // New hub subcommands (including `add` alias and `list` alias)
+        assert!(matches!(
+            FullCli::try_parse_from([
+                "farm",
+                "hub",
+                "add",
+                "https://farm.example.ts.net",
+                "--name",
+                "office",
+                "--token",
+                "tok",
+                "--no-verify"
+            ])
+            .unwrap()
+            .top,
+            TestTop::Hub {
+                action: Some(HubCmd::Join(_)),
+                ..
+            }
+        ));
+        assert!(matches!(
+            FullCli::try_parse_from(["farm", "hub", "list", "--probe"]).unwrap().top,
+            TestTop::Hub {
+                action: Some(HubCmd::Ls { probe: true }),
+                ..
+            }
+        ));
+        assert!(matches!(
+            FullCli::try_parse_from(["farm", "hub", "drain", "agent-1", "--note", "maintenance"])
+                .unwrap()
+                .top,
+            TestTop::Hub {
+                action: Some(HubCmd::Drain { ref id, note: Some(ref n) }),
+                ..
+            } if id == "agent-1" && n == "maintenance"
+        ));
+        assert!(matches!(
+            FullCli::try_parse_from(["farm", "hub", "undrain", "agent-1"])
+                .unwrap()
+                .top,
+            TestTop::Hub {
+                action: Some(HubCmd::Undrain { ref id }),
+                ..
+            } if id == "agent-1"
+        ));
+        assert!(matches!(
+            FullCli::try_parse_from(["farm", "hub", "token", "create", "--name", "lab-mac", "--kind", "agent"])
+                .unwrap()
+                .top,
+            TestTop::Hub {
+                action: Some(HubCmd::Token {
+                    action: HubTokenCmd::Create { .. }
+                }),
+                ..
+            }
+        ));
+
+        // Top-level shortcuts
+        assert!(matches!(
+            parse_args(&[
+                "farm",
+                "join",
+                "https://farm.example.ts.net",
+                "--as-agent",
+                "--id",
+                "lab-mac",
+                "--token-stdin",
+                "--install"
+            ]),
+            Cmd::Join(JoinArgs {
+                as_agent: true,
+                install: true,
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_args(&["farm", "use", "office"]),
+            Cmd::Use { ref target } if target == "office"
+        ));
+        assert!(matches!(
+            parse_args(&["farm", "leave", "office", "--remove"]),
+            Cmd::Leave {
+                name: Some(ref n),
+                remove: true,
+                agent: false,
+                ..
+            } if n == "office"
+        ));
+        assert!(matches!(
+            parse_args(&["farm", "hubs", "--probe"]),
+            Cmd::Hubs { probe: true }
+        ));
+        assert!(matches!(
+            parse_args(&["farm", "config", "set", "theme", "dark"]),
+            Cmd::Config {
+                action: ConfigCmd::Set { ref key, ref value }
+            } if key == "theme" && value == "dark"
+        ));
     }
 
     #[test]

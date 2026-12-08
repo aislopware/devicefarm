@@ -7,9 +7,10 @@ use std::collections::BTreeMap;
 use arbitrary::Arbitrary;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use farm::proto::{
-    Access, DeviceCapabilities, DeviceInfo, DeviceKind, DeviceState, DeviceView, DriverKind, LeaseView, Platform,
+    Access, AgentStatus, DeviceCapabilities, DeviceInfo, DeviceKind, DeviceState, DeviceView, DriverKind, LeaseView,
+    Platform, StatusView,
 };
-use farm::tui::state::{AppState, Msg, Tab};
+use farm::tui::state::{AppState, HubChoice, Msg, Tab};
 use farm::tui::theme::ThemeMode;
 use farm::tui::update::update;
 use farm::tui::views::render;
@@ -95,7 +96,44 @@ struct TuiFuzzInput {
 }
 
 fn sample_state(tab: Tab, theme: ThemeMode) -> AppState {
-    let mut state = AppState::new("http://127.0.0.1:8780".into(), tab, None, 5, theme);
+    let mut state = AppState::new("http://127.0.0.1:8780".into(), tab, None, 5, theme)
+        .with_hub_name("office")
+        .with_hub_profiles(vec![
+            HubChoice {
+                name: "local".into(),
+                url: "embedded local daemon".into(),
+                auth: "local".into(),
+                is_local: true,
+                active: false,
+            },
+            HubChoice {
+                name: "office".into(),
+                url: "https://office.example.ts.net".into(),
+                auth: "tailscale".into(),
+                is_local: false,
+                active: true,
+            },
+        ]);
+    state.data.status = Some(StatusView {
+        version: "0.1.0".into(),
+        agents: vec![AgentStatus {
+            id: "local".into(),
+            hostname: "host.local".into(),
+            version: Some("0.1.0".into()),
+            agent_device_version: Some("0.14.0".into()),
+            capabilities: DeviceCapabilities {
+                adb: true,
+                agent_device: true,
+                stream: true,
+                mjpeg: true,
+                screenshot: true,
+            },
+            drained: false,
+            drain_note: None,
+        }],
+        queue: 0,
+        victorialogs: None,
+    });
     state.data.devices = vec![
         DeviceView {
             info: DeviceInfo {

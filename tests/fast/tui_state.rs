@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use proptest::prelude::*;
 
+use farm::api::{FarmConfig, HubProfile};
 use farm::proto::{
     Access, AgentStatus, AuditEntry, DeviceCapabilities, DeviceState, DeviceUsage, DeviceView, HubEvent, LeaseLimits,
     LeaseView, Platform, Point, PrincipalUsage, QueueEntry, QueueView, StatusView, Totals, Usage, WhoAmI,
@@ -16,8 +17,9 @@ use farm::tui::metrics::{
     pct_change, principal_label, starts_per_bucket, truncate_str, utilization_rows,
 };
 use farm::tui::state::{
-    ApiResponse, AppState, AuditSlot, Effect, InputMode, LeaseAccessModal, LeaseForm, LeaseScope, LeasesSlot,
-    LeasesViewMode, Modal, Msg, Route, SseStatus, Tab, UsageSlot,
+    ApiResponse, AppState, AuditSlot, CommandTarget, Effect, HubChoice, InputMode, LeaseAccessModal, LeaseForm,
+    LeaseScope, LeasesSlot, LeasesViewMode, Modal, Msg, OverviewFocus, Route, SseStatus, Tab, UsageSlot,
+    hub_choices_from_config,
 };
 use farm::tui::theme::{ThemeMode, Tone};
 use farm::tui::update::update;
@@ -267,6 +269,8 @@ pub fn sample_tui_state(admin: bool) -> AppState {
                     mjpeg: true,
                     screenshot: true,
                 },
+                drained: false,
+                drain_note: None,
             },
             AgentStatus {
                 id: "agent-2".into(),
@@ -280,6 +284,8 @@ pub fn sample_tui_state(admin: bool) -> AppState {
                     mjpeg: true,
                     screenshot: true,
                 },
+                drained: false,
+                drain_note: None,
             },
         ],
         queue: 1,
@@ -608,6 +614,165 @@ fn metrics_edge_cases_and_csv_formula_neutralization() {
     assert!(csv.contains("'=CMD"));
     assert!(csv.contains("'@evil@example.com"));
     assert!(csv.contains("'+SUM(1,1)"));
+}
+
+#[test]
+fn hub_switcher_join_form_live_switch_palette_and_agent_drain() {
+    let mut cfg = FarmConfig {
+        current: Some("office".into()),
+        ..FarmConfig::default()
+    };
+    cfg.hubs.insert(
+        "office".into(),
+        HubProfile {
+            url: "https://office.example.ts.net".into(),
+            token: Some("raw-secret-never-shown".into()),
+            ..HubProfile::default()
+        },
+    );
+    cfg.hubs.insert(
+        "ci".into(),
+        HubProfile {
+            url: "https://ci.example.com".into(),
+            token_file: Some("/tmp/ci.token".into()),
+            ..HubProfile::default()
+        },
+    );
+
+    let choices = hub_choices_from_config(&cfg, "office", "https://office.example.ts.net");
+    assert_eq!(choices.len(), 3);
+    assert_eq!(choices[0].name, "local");
+    assert!(choices[0].is_local);
+    assert_eq!(choices[1].name, "ci");
+    assert_eq!(choices[1].auth, "token-file");
+    assert_eq!(choices[2].name, "office");
+    assert!(choices[2].active);
+    assert!(!format!("{choices:?}").contains("raw-secret-never-shown"));
+
+    let mut state = sample_tui_state(true)
+        .with_hub_name("office")
+        .with_hub_profiles(choices);
+
+    // Command palette includes HubSwitcher, JoinHub, and per-profile SwitchHub items
+    let palette_items = state.command_items("");
+    assert!(palette_items.iter().any(|i| i.target == CommandTarget::HubSwitcher));
+    assert!(palette_items.iter().any(|i| i.target == CommandTarget::JoinHub));
+    assert!(
+        palette_items
+            .iter()
+            .any(|i| i.target == CommandTarget::SwitchHub("ci".into()))
+    );
+
+    // Press `H` -> opens Modal::HubSwitcher (pre-selecting active "office" at index 2)
+    let _ = update(&mut state, key(KeyCode::Char('H')), BASE_TS);
+    assert!(matches!(
+        state.modal.as_deref(),
+        Some(Modal::HubSwitcher { selected: 2 })
+    ));
+
+    // Move up to `ci` (index 1) and press Enter -> Effect::SwitchHub { name: "ci" }
+    let _ = update(&mut state, key(KeyCode::Up), BASE_TS);
+    let effs = update(&mut state, key(KeyCode::Enter), BASE_TS);
+    assert!(
+        effs.iter()
+            .any(|e| matches!(e, Effect::SwitchHub { name } if name == "ci")),
+        "expected SwitchHub(ci), got {effs:?}"
+    );
+
+    // Open switcher again, press `x` on `ci` -> Effect::RemoveHub { name: "ci" }
+    let _ = update(&mut state, key(KeyCode::Char('H')), BASE_TS);
+    if let Some(Modal::HubSwitcher { selected }) = state.modal.as_deref_mut() {
+        *selected = 1;
+    }
+    let effs = update(&mut state, key(KeyCode::Char('x')), BASE_TS);
+    assert!(
+        effs.iter()
+            .any(|e| matches!(e, Effect::RemoveHub { name } if name == "ci"))
+    );
+
+    // Removing `local` (index 0) is rejected with toast and no RemoveHub effect
+    if let Some(Modal::HubSwitcher { selected }) = state.modal.as_deref_mut() {
+        *selected = 0;
+    }
+    let effs = update(&mut state, key(KeyCode::Char('x')), BASE_TS);
+    assert!(!effs.iter().any(|e| matches!(e, Effect::RemoveHub { .. })));
+
+    // Press `a` -> Modal::JoinHub; paste URL, Tab to Alias, paste Alias, Enter -> Effect::JoinHub
+    let _ = update(&mut state, key(KeyCode::Char('a')), BASE_TS);
+    assert!(matches!(state.modal.as_deref(), Some(Modal::JoinHub(_))));
+    let _ = update(&mut state, Msg::Paste("https://lab.example.ts.net".into()), BASE_TS);
+    let _ = update(&mut state, key(KeyCode::Tab), BASE_TS);
+    let _ = update(&mut state, Msg::Paste("lab".into()), BASE_TS);
+    let effs = update(&mut state, key(KeyCode::Enter), BASE_TS);
+    assert!(effs.iter().any(|e| matches!(
+        e,
+        Effect::JoinHub {
+            url,
+            name: Some(n),
+            token_file: None
+        } if url == "https://lab.example.ts.net" && n == "lab"
+    )));
+
+    // Msg::HubSwitched resets caches, bumps fetch generations, emits fresh fetches, and sets toast
+    let prev_gen = state.data.devices_slot.generation;
+    let new_profiles = vec![HubChoice {
+        name: "local".into(),
+        url: "http://127.0.0.1:9999".into(),
+        auth: "local".into(),
+        is_local: true,
+        active: true,
+    }];
+    let effs = update(
+        &mut state,
+        Msg::HubSwitched {
+            name: "local".into(),
+            url: "http://127.0.0.1:9999".into(),
+            profiles: new_profiles,
+        },
+        BASE_TS + 1,
+    );
+    assert_eq!(state.hub_name, "local");
+    assert_eq!(state.hub_url, "http://127.0.0.1:9999");
+    assert!(state.data.devices.is_empty());
+    assert!(state.data.devices_slot.generation > prev_gen);
+    assert!(effs.iter().any(|e| matches!(e, Effect::FetchDevices(_))));
+    assert!(effs.iter().any(|e| matches!(e, Effect::FetchStatus(_))));
+    assert!(state.toast.as_ref().is_some_and(|t| t.message.contains("local")));
+
+    // Overview Agents pane: `D` toggles DrainAgent for admins, warns for non-admins
+    let mut admin_state = sample_tui_state(true);
+    admin_state.route = Route::Tab(Tab::Overview);
+    admin_state.overview.focus = OverviewFocus::Agents;
+    admin_state.overview.agent_selected = 0;
+    let effs = update(&mut admin_state, key(KeyCode::Char('D')), BASE_TS);
+    assert!(effs.iter().any(|e| matches!(
+        e,
+        Effect::DrainAgent {
+            id,
+            drain: true,
+            note: None
+        } if id == "agent-1"
+    )));
+
+    // Already-drained agent toggles to drain: false (undrain)
+    admin_state.data.status.as_mut().unwrap().agents[0].drained = true;
+    let effs = update(&mut admin_state, key(KeyCode::Char('D')), BASE_TS);
+    assert!(effs.iter().any(|e| matches!(
+        e,
+        Effect::DrainAgent {
+            id,
+            drain: false,
+            note: None
+        } if id == "agent-1"
+    )));
+
+    // Non-admin pressing `D` gets a warning toast and zero DrainAgent effects
+    let mut user_state = sample_tui_state(false);
+    user_state.route = Route::Tab(Tab::Overview);
+    user_state.overview.focus = OverviewFocus::Agents;
+    let effs = update(&mut user_state, key(KeyCode::Char('D')), BASE_TS);
+    assert!(!effs.iter().any(|e| matches!(e, Effect::DrainAgent { .. })));
+    assert!(user_state.toast.is_some());
 }
 
 proptest! {

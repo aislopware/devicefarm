@@ -218,6 +218,8 @@ pub struct AgentConn {
     pub capabilities: DeviceCapabilities,
     pub catalog: Vec<CatalogTemplate>,
     pub conn_id: u64,
+    pub drained: bool,
+    pub drain_note: Option<String>,
 }
 
 pub struct Waiter {
@@ -271,6 +273,8 @@ pub struct Hub {
     pub clock: Arc<dyn Clock>,
     pub devices: RwLock<HashMap<String, DevEntry>>,
     pub agents: Mutex<HashMap<String, AgentConn>>,
+    /// Agents placed in maintenance drain (`agent_id -> optional note`); survives reconnects.
+    pub drained_agents: Mutex<HashMap<String, Option<String>>>,
     pub pending_streams: Mutex<HashMap<String, oneshot::Sender<WebSocket>>>,
     pub pending_ready: Mutex<HashMap<String, oneshot::Sender<AgentMsg>>>,
     pub waiters: Mutex<Vec<Waiter>>,
@@ -389,6 +393,7 @@ impl Hub {
             clock,
             devices: RwLock::default(),
             agents: Mutex::default(),
+            drained_agents: Mutex::default(),
             pending_streams: Mutex::default(),
             pending_ready: Mutex::default(),
             waiters: Mutex::default(),

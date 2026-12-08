@@ -11,8 +11,8 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 
 use farm::tui::state::{
-    AppState, AuditInspectorModal, CommandPaletteState, DisableModal, LeaseAccessModal, LeaseForm, Modal, ReleaseModal,
-    RenewModal, Route, ScreenshotModal, Tab,
+    AppState, AuditInspectorModal, CommandPaletteState, DisableModal, HubChoice, JoinHubForm, LeaseAccessModal,
+    LeaseForm, Modal, ReleaseModal, RenewModal, Route, ScreenshotModal, Tab,
 };
 use farm::tui::views::render;
 use farm::tui::widgets::TextInput;
@@ -58,7 +58,24 @@ fn state_for_variant(route_idx: u8, modal_idx: u8, adversarial: bool) -> AppStat
         _ => Route::Tab(Tab::Audit),
     };
 
-    state.modal = match modal_idx % 10 {
+    state.hub_profiles = vec![
+        HubChoice {
+            name: "local".into(),
+            url: "embedded local daemon".into(),
+            auth: "local".into(),
+            is_local: true,
+            active: true,
+        },
+        HubChoice {
+            name: "office".into(),
+            url: "https://office.example.ts.net".into(),
+            auth: "tailscale".into(),
+            is_local: false,
+            active: false,
+        },
+    ];
+
+    state.modal = match modal_idx % 12 {
         0 => None,
         1 => Some(Box::new(Modal::CommandPalette(CommandPaletteState {
             query: TextInput::new("pix"),
@@ -102,6 +119,14 @@ fn state_for_variant(route_idx: u8, modal_idx: u8, adversarial: bool) -> AppStat
             entry: state.audit.entries[0].clone(),
             scroll: 0,
         }))),
+        9 => Some(Box::new(Modal::HubSwitcher { selected: 1 })),
+        10 => {
+            let mut f = JoinHubForm::new();
+            f.url = TextInput::new("https://staging.example.ts.net");
+            f.name = TextInput::new("staging");
+            f.error = Some("connection refused".into());
+            Some(Box::new(Modal::JoinHub(f)))
+        }
         _ => Some(Box::new(Modal::Help { scroll: 0 })),
     };
     state
@@ -124,7 +149,7 @@ fn extreme_tiny_dimensions_all_routes_and_all_modals_never_panic() {
             let s = state_for_variant(route_idx, 0, true);
             draw_at(&s, w, h);
         }
-        for modal_idx in 1..10 {
+        for modal_idx in 1..12 {
             let s = state_for_variant(0, modal_idx, true);
             draw_at(&s, w, h);
         }
@@ -139,7 +164,7 @@ proptest! {
         w in 0u16..=300,
         h in 0u16..=120,
         route_idx in 0u8..6,
-        modal_idx in 0u8..10,
+        modal_idx in 0u8..12,
         adversarial in any::<bool>()
     ) {
         let state = state_for_variant(route_idx, modal_idx, adversarial);
