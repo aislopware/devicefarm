@@ -240,11 +240,12 @@ jobs:
           git clone --depth 1 "https://x-access-token:${token}@github.com/aislopware/homebrew-tap.git" tap
           cd tap
           cp "${formula}" Formula/farm.rb
+          git add Formula/farm.rb
           git config user.name "farm-release"
           git config user.email "release@aislopware.invalid"
-          if git diff --quiet; then
+          if git diff --cached --quiet; then
             echo "Formula/farm.rb is already at ${TAG}"
           else
-            git commit -am "farm ${TAG#v}"
+            git commit -m "farm ${TAG#v}"
             git push
           fi
