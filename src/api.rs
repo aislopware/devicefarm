@@ -593,6 +593,52 @@ pub fn resolve_token(flag: Option<&str>, hub_url: &str) -> Option<String> {
     None
 }
 
+/// Normalize proxy-downgraded access URLs when talking to an HTTPS hub.
+///
+/// Older hubs behind TLS-terminating reverse proxies (such as `tailscale serve`) may return
+/// `http://<host>:80/<path>` or `ws://<host>:80/<path>` for the same host. When `client_base`
+/// uses `https://` and `returned` targets the same host over `http://` or `ws://` without a
+/// non-80 port, rewrite the origin to `https://` or `wss://` (preserving `client_base`'s host
+/// and optional port). Different hosts, explicit non-80 ports, and already-secure URLs are
+/// returned untouched.
+pub fn normalize_proxy_url(client_base: &str, returned: &str) -> String {
+    let base_trimmed = client_base.trim().trim_end_matches('/');
+    let Some(base_rest) = base_trimmed
+        .strip_prefix("https://")
+        .or_else(|| base_trimmed.strip_prefix("HTTPS://"))
+    else {
+        return returned.to_string();
+    };
+    let base_authority = base_rest.split('/').next().unwrap_or("");
+    let (base_host, _) = split_host(base_authority);
+    if base_host.is_empty() {
+        return returned.to_string();
+    }
+
+    let ret_trimmed = returned.trim();
+    let (target_scheme, ret_rest) = if let Some(rest) = ret_trimmed
+        .strip_prefix("http://")
+        .or_else(|| ret_trimmed.strip_prefix("HTTP://"))
+    {
+        ("https", rest)
+    } else if let Some(rest) = ret_trimmed
+        .strip_prefix("ws://")
+        .or_else(|| ret_trimmed.strip_prefix("WS://"))
+    {
+        ("wss", rest)
+    } else {
+        return returned.to_string();
+    };
+
+    let split_idx = ret_rest.find(['/', '?', '#']).unwrap_or(ret_rest.len());
+    let (ret_authority, ret_tail) = ret_rest.split_at(split_idx);
+    let (ret_host, ret_port) = split_host(ret_authority);
+    if !ret_host.eq_ignore_ascii_case(base_host) || !matches!(ret_port, None | Some("80")) {
+        return returned.to_string();
+    }
+    format!("{target_scheme}://{base_authority}{ret_tail}")
+}
+
 /// Result alias for [`FarmClient`] HTTP/SSE operations.
 pub type ApiResult<T> = Result<T, ApiError>;
 
@@ -919,6 +965,29 @@ impl FarmClient {
         self.get_json("/v1/devices").await
     }
 
+    fn normalize_opt_url(&self, slot: &mut Option<String>) {
+        if let Some(url) = slot.as_mut() {
+            *url = normalize_proxy_url(&self.base, url);
+        }
+    }
+
+    pub fn normalize_lease_access(&self, lease: &mut LeaseView) {
+        if let Some(access) = lease.access.as_mut() {
+            self.normalize_opt_url(&mut access.agent_device_url);
+            self.normalize_opt_url(&mut access.stream_url);
+            self.normalize_opt_url(&mut access.mjpeg_url);
+            self.normalize_opt_url(&mut access.input_ws_url);
+            self.normalize_opt_url(&mut access.screenshot_url);
+        }
+    }
+
+    pub fn normalize_handover(&self, resp: &mut HandoverResponse) {
+        self.normalize_opt_url(&mut resp.agent_device_url);
+        self.normalize_opt_url(&mut resp.stream_url);
+        self.normalize_opt_url(&mut resp.mjpeg_url);
+        self.normalize_opt_url(&mut resp.input_ws_url);
+    }
+
     pub async fn leases(&self, filter: &LeaseListFilter) -> Result<Vec<LeaseView>, ApiError> {
         let mut qs = Vec::new();
         if filter.all {
@@ -944,35 +1013,47 @@ impl FarmClient {
         } else {
             format!("/v1/leases?{}", qs.join("&"))
         };
-        self.get_json(&path).await
+        let mut list: Vec<LeaseView> = self.get_json(&path).await?;
+        for lease in &mut list {
+            self.normalize_lease_access(lease);
+        }
+        Ok(list)
     }
 
     pub async fn get_lease(&self, id: &str) -> Result<LeaseView, ApiError> {
-        self.get_json(&format!("/v1/leases/{}", urlencode(id))).await
+        let mut lease: LeaseView = self.get_json(&format!("/v1/leases/{}", urlencode(id))).await?;
+        self.normalize_lease_access(&mut lease);
+        Ok(lease)
     }
 
     pub async fn create_lease(&self, req: &LeaseRequest, idempotency_key: Option<&str>) -> Result<LeaseView, ApiError> {
         let timeout_secs = u64::from(req.wait.unwrap_or(0)) + 540;
-        self.request_json(
-            Method::POST,
-            "/v1/leases",
-            Some(req),
-            idempotency_key,
-            Some(Duration::from_secs(timeout_secs)),
-        )
-        .await
+        let mut lease: LeaseView = self
+            .request_json(
+                Method::POST,
+                "/v1/leases",
+                Some(req),
+                idempotency_key,
+                Some(Duration::from_secs(timeout_secs)),
+            )
+            .await?;
+        self.normalize_lease_access(&mut lease);
+        Ok(lease)
     }
 
     pub async fn renew_lease(&self, id: &str, minutes: Option<u32>) -> Result<LeaseView, ApiError> {
         let body = json!({ "minutes": minutes });
-        self.request_json(
-            Method::POST,
-            &format!("/v1/leases/{}/renew", urlencode(id)),
-            Some(&body),
-            None,
-            None,
-        )
-        .await
+        let mut lease: LeaseView = self
+            .request_json(
+                Method::POST,
+                &format!("/v1/leases/{}/renew", urlencode(id)),
+                Some(&body),
+                None,
+                None,
+            )
+            .await?;
+        self.normalize_lease_access(&mut lease);
+        Ok(lease)
     }
 
     pub async fn release_lease(&self, id: &str, stop: bool) -> Result<(), ApiError> {
@@ -999,14 +1080,17 @@ impl FarmClient {
 
     pub async fn handover_lease(&self, id: &str, minutes: Option<u32>) -> Result<HandoverResponse, ApiError> {
         let body = json!({ "minutes": minutes });
-        self.request_json(
-            Method::POST,
-            &format!("/v1/leases/{}/handover", urlencode(id)),
-            Some(&body),
-            None,
-            None,
-        )
-        .await
+        let mut resp: HandoverResponse = self
+            .request_json(
+                Method::POST,
+                &format!("/v1/leases/{}/handover", urlencode(id)),
+                Some(&body),
+                None,
+                None,
+            )
+            .await?;
+        self.normalize_handover(&mut resp);
+        Ok(resp)
     }
 
     pub async fn disable_device(&self, id: &str, note: Option<&str>) -> Result<(), ApiError> {

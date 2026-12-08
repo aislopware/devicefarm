@@ -425,6 +425,8 @@ async fn physical_android_and_ios_clean_slate_teardown() {
     assert_eq!(ios_devs.len(), 2);
     assert_eq!(ios_devs[0].state, DeviceState::Ready);
     assert_eq!(ios_devs[1].state, DeviceState::Unavailable);
+    assert!(ios_devs[0].capabilities.screenshot);
+    assert!(ios_devs[0].capabilities.mjpeg);
 
     ios.prepare(&ios_devs[0], "l-ios-1", "alice").await.unwrap();
     ios.release(&ios_devs[0], false).await;
@@ -434,6 +436,112 @@ async fn physical_android_and_ios_clean_slate_teardown() {
             .iter()
             .any(|c| c.args.iter().any(|a| a == "uninstall") && c.args.iter().any(|a| a == "com.example.testapp"))
     );
+}
+
+#[tokio::test]
+async fn ios_real_device_screenshot_devicectl_fallback_and_errors() {
+    use farm::agent::runner::{CommandRunner, CommandSpec};
+
+    struct WriteDestRunner {
+        payload: Vec<u8>,
+        seen_dest: std::sync::Mutex<Option<std::path::PathBuf>>,
+    }
+    impl CommandRunner for WriteDestRunner {
+        fn run<'a>(
+            &'a self,
+            spec: CommandSpec,
+        ) -> std::pin::Pin<Box<dyn Future<Output = anyhow::Result<CommandOutput>> + Send + 'a>> {
+            Box::pin(async move {
+                assert_eq!(spec.program, "/usr/bin/xcrun");
+                assert!(spec.args.windows(2).any(|w| w == ["capture", "screenshot"]));
+                assert!(
+                    spec.args
+                        .windows(2)
+                        .any(|w| w == ["--device", "00008130-000123456789001E"])
+                );
+                let dest = spec
+                    .args
+                    .windows(2)
+                    .find_map(|w| (w[0] == "--destination").then(|| std::path::PathBuf::from(&w[1])))
+                    .expect("--destination flag");
+                std::fs::write(&dest, &self.payload)?;
+                *self.seen_dest.lock().unwrap() = Some(dest);
+                Ok(CommandOutput::ok(Vec::new()))
+            })
+        }
+    }
+
+    let dev = ios_real_device("00008130-000123456789001E", "iPhone 16 Pro", "18.5");
+    let png = synthetic_png();
+
+    // 1. Primary path: `xcrun devicectl device capture screenshot --device <udid> --destination <tmp.png>`
+    //    writes a PNG file at `--destination`, returns bytes, and RAII guard deletes the temp file.
+    let write_runner = Arc::new(WriteDestRunner {
+        payload: png.clone(),
+        seen_dest: std::sync::Mutex::new(None),
+    });
+    let ios_primary = Ios::with_runner(
+        IosConfig {
+            enabled: true,
+            real: true,
+            vphone: false,
+            ..IosConfig::default()
+        },
+        write_runner.clone(),
+    );
+    let captured = ios_primary.screenshot(&dev).await.unwrap();
+    assert_eq!(captured, png);
+    let temp_path = write_runner.seen_dest.lock().unwrap().clone().unwrap();
+    assert!(!temp_path.exists(), "RAII guard must delete temp screenshot file");
+
+    // 2. Fallback path: when `devicectl` fails, falls back to `idevicescreenshot -u <udid> <tmp.png>`.
+    let fb_runner = Arc::new(FakeRunner::new());
+    fb_runner.push_result(Ok(CommandOutput {
+        status: 1,
+        stdout: Vec::new(),
+        stderr: b"unknown subcommand 'capture'".to_vec(),
+    }));
+    fb_runner.push_result(Ok(CommandOutput::ok(png.clone())));
+    let ios_fb = Ios::with_runner(
+        IosConfig {
+            enabled: true,
+            real: true,
+            vphone: false,
+            ..IosConfig::default()
+        },
+        fb_runner.clone(),
+    );
+    let fb_shot = ios_fb.screenshot(&dev).await.unwrap();
+    assert_eq!(fb_shot, png);
+    let rec = fb_runner.recorded();
+    assert_eq!(rec.len(), 2);
+    assert_eq!(rec[0].program, "/usr/bin/xcrun");
+    assert_eq!(rec[1].program, "idevicescreenshot");
+    assert!(rec[1].args.windows(2).any(|w| w == ["-u", &dev.serial]));
+
+    // 3. Both fail -> returns clear error including devicectl stderr.
+    let err_runner = Arc::new(FakeRunner::new());
+    err_runner.push_result(Ok(CommandOutput {
+        status: 1,
+        stdout: Vec::new(),
+        stderr: b"device is locked".to_vec(),
+    }));
+    err_runner.push_result(Ok(CommandOutput {
+        status: 1,
+        stdout: Vec::new(),
+        stderr: b"idevicescreenshot not found".to_vec(),
+    }));
+    let ios_err = Ios::with_runner(
+        IosConfig {
+            enabled: true,
+            real: true,
+            vphone: false,
+            ..IosConfig::default()
+        },
+        err_runner,
+    );
+    let err_msg = format!("{:#}", ios_err.screenshot(&dev).await.unwrap_err());
+    assert!(err_msg.contains("device is locked"), "got: {err_msg}");
 }
 
 // ---------------- Health: capacity, hysteresis, crash recovery ----------------

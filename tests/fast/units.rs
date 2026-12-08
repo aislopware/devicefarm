@@ -10,9 +10,9 @@ use serde_json::{Value, json};
 use farm::adb;
 use farm::agent::AgentConfig;
 use farm::api::{
-    ApiError as ClientApiError, FarmConfig, HubProfile, HubSource, active_profile_name, derive_hub_name,
-    load_config_from, masked_config_json, normalize_hub_url, resolve_target_with, run_token_command, save_config_to,
-    validate_hub_name,
+    ApiError as ClientApiError, FarmClient, FarmConfig, HubProfile, HubSource, active_profile_name, derive_hub_name,
+    load_config_from, masked_config_json, normalize_hub_url, normalize_proxy_url, resolve_target_with,
+    run_token_command, save_config_to, validate_hub_name,
 };
 use farm::client::{lease_env_map, parse_range_secs, resolve_requester, resolve_run_id};
 use farm::hub::adpolicy::{Pin, pin_rpc};
@@ -1145,4 +1145,135 @@ fn hub_and_agent_config_and_service_renderers() {
     );
     assert!(unit.contains("ExecStart=\"/usr/local/bin/farm\" agent --config \"/etc/farm/agent.toml\""));
     assert!(unit.contains("Restart=always"));
+}
+
+#[rstest]
+#[case(
+    "https://farm.example.ts.net",
+    "http://farm.example.ts.net:80/v1/leases/l1/agent-device",
+    "https://farm.example.ts.net/v1/leases/l1/agent-device"
+)]
+#[case(
+    "https://farm.example.ts.net",
+    "http://FARM.EXAMPLE.TS.NET/v1/leases/l1/screenshot",
+    "https://farm.example.ts.net/v1/leases/l1/screenshot"
+)]
+#[case(
+    "https://farm.example.ts.net",
+    "ws://farm.example.ts.net:80/v1/leases/l1/input",
+    "wss://farm.example.ts.net/v1/leases/l1/input"
+)]
+#[case(
+    "https://farm.example.ts.net",
+    "ws://farm.example.ts.net/v1/leases/l1/input",
+    "wss://farm.example.ts.net/v1/leases/l1/input"
+)]
+#[case(
+    "https://farm.example.ts.net:8443",
+    "http://farm.example.ts.net:80/v1/leases/l1/stream",
+    "https://farm.example.ts.net:8443/v1/leases/l1/stream"
+)]
+#[case(
+    "https://farm.example.ts.net:8443",
+    "ws://farm.example.ts.net:80/v1/leases/l1/input",
+    "wss://farm.example.ts.net:8443/v1/leases/l1/input"
+)]
+#[case(
+    "https://farm.example.ts.net",
+    "http://farm.example.ts.net:8780/v1/leases/l1/stream",
+    "http://farm.example.ts.net:8780/v1/leases/l1/stream"
+)]
+#[case(
+    "https://farm.example.ts.net",
+    "http://other.example.ts.net:80/v1/leases/l1/stream",
+    "http://other.example.ts.net:80/v1/leases/l1/stream"
+)]
+#[case(
+    "http://farm.example.ts.net:8780",
+    "http://farm.example.ts.net:80/v1/leases/l1/stream",
+    "http://farm.example.ts.net:80/v1/leases/l1/stream"
+)]
+#[case(
+    "https://farm.example.ts.net",
+    "https://farm.example.ts.net/v1/leases/l1/stream",
+    "https://farm.example.ts.net/v1/leases/l1/stream"
+)]
+#[case(
+    "https://farm.example.ts.net",
+    "wss://farm.example.ts.net/v1/leases/l1/input",
+    "wss://farm.example.ts.net/v1/leases/l1/input"
+)]
+fn normalize_proxy_url_matrix(#[case] base: &str, #[case] returned: &str, #[case] expected: &str) {
+    assert_eq!(normalize_proxy_url(base, returned), expected);
+}
+
+#[test]
+fn farm_client_normalizes_lease_access_and_handover_urls() {
+    let client = FarmClient::new("https://farm.example.ts.net", None).unwrap();
+    let mut lease = LeaseView {
+        id: "l1".into(),
+        device_id: "ios-1".into(),
+        platform: Platform::Ios,
+        device_name: "iPhone 16".into(),
+        principal: "alice@example.com".into(),
+        purpose: None,
+        run_id: None,
+        label: None,
+        created_at: BASE_TS,
+        expires_at: BASE_TS + 1800,
+        ended_at: None,
+        end_reason: None,
+        sticky_hit: false,
+        access: Some(Access {
+            adb: None,
+            agent_device_url: Some("http://farm.example.ts.net:80/v1/leases/l1/agent-device".into()),
+            agent_device_token: Some("tok".into()),
+            device_selector: Some("UDID".into()),
+            stream_url: Some("http://farm.example.ts.net:80/v1/leases/l1/stream".into()),
+            mjpeg_url: Some("http://farm.example.ts.net/v1/leases/l1/stream.mjpeg".into()),
+            input_ws_url: Some("ws://farm.example.ts.net:80/v1/leases/l1/input".into()),
+            screenshot_url: Some("http://farm.example.ts.net:80/v1/leases/l1/screenshot".into()),
+        }),
+    };
+    client.normalize_lease_access(&mut lease);
+    let a = lease.access.unwrap();
+    assert_eq!(
+        a.agent_device_url.as_deref(),
+        Some("https://farm.example.ts.net/v1/leases/l1/agent-device")
+    );
+    assert_eq!(
+        a.stream_url.as_deref(),
+        Some("https://farm.example.ts.net/v1/leases/l1/stream")
+    );
+    assert_eq!(
+        a.mjpeg_url.as_deref(),
+        Some("https://farm.example.ts.net/v1/leases/l1/stream.mjpeg")
+    );
+    assert_eq!(
+        a.input_ws_url.as_deref(),
+        Some("wss://farm.example.ts.net/v1/leases/l1/input")
+    );
+    assert_eq!(
+        a.screenshot_url.as_deref(),
+        Some("https://farm.example.ts.net/v1/leases/l1/screenshot")
+    );
+
+    let mut ho = farm::proto::HandoverResponse {
+        lease_id: "l1".into(),
+        token: "htok".into(),
+        expires_at: BASE_TS + 600,
+        agent_device_url: Some("http://farm.example.ts.net:80/v1/leases/l1/agent-device".into()),
+        stream_url: Some("http://farm.example.ts.net:80/v1/leases/l1/stream".into()),
+        mjpeg_url: Some("http://farm.example.ts.net:80/v1/leases/l1/stream.mjpeg".into()),
+        input_ws_url: Some("ws://farm.example.ts.net:80/v1/leases/l1/input".into()),
+    };
+    client.normalize_handover(&mut ho);
+    assert_eq!(
+        ho.agent_device_url.as_deref(),
+        Some("https://farm.example.ts.net/v1/leases/l1/agent-device")
+    );
+    assert_eq!(
+        ho.input_ws_url.as_deref(),
+        Some("wss://farm.example.ts.net/v1/leases/l1/input")
+    );
 }

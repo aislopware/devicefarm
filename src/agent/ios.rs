@@ -397,7 +397,13 @@ impl Ios {
                     state,
                     detail,
                     tags: Vec::new(),
-                    capabilities: DeviceCapabilities::default(),
+                    capabilities: DeviceCapabilities {
+                        adb: false,
+                        agent_device: false,
+                        stream: false,
+                        mjpeg: true,
+                        screenshot: true,
+                    },
                     props,
                 });
             }
@@ -555,9 +561,85 @@ impl Ios {
         }
     }
 
+    async fn capture_real_screenshot(&self, udid: &str) -> Result<Vec<u8>> {
+        static SHOT_N: AtomicU64 = AtomicU64::new(0);
+        let n = SHOT_N.fetch_add(1, Ordering::Relaxed);
+        let tmp = std::env::temp_dir().join(format!("farm-ios-shot-{}-{n}.png", std::process::id()));
+        let _guard = TempFileGuard(tmp.clone());
+        let tmp_str = tmp.display().to_string();
+
+        let devicectl_out = self
+            .runner
+            .run(
+                CommandSpec::new("/usr/bin/xcrun")
+                    .args([
+                        "devicectl",
+                        "device",
+                        "capture",
+                        "screenshot",
+                        "--device",
+                        udid,
+                        "--destination",
+                        &tmp_str,
+                    ])
+                    .timeout(Duration::from_secs(30)),
+            )
+            .await;
+
+        let devicectl_err = match devicectl_out {
+            Ok(out) if out.success() => {
+                if let Some(bytes) = read_screenshot_bytes(&tmp, &out.stdout) {
+                    return Ok(bytes);
+                }
+                "devicectl succeeded but produced no valid PNG/JPEG screenshot".to_string()
+            }
+            Ok(out) => {
+                let stderr = out.stderr_str().trim().to_string();
+                let stdout = out.stdout_str().trim().to_string();
+                if !stderr.is_empty() {
+                    stderr
+                } else if !stdout.is_empty() {
+                    stdout
+                } else {
+                    format!("exit status {}", out.status)
+                }
+            }
+            Err(e) => format!("{e:#}"),
+        };
+
+        let _ = std::fs::remove_file(&tmp);
+
+        let fallback_out = self
+            .runner
+            .run(
+                CommandSpec::new("idevicescreenshot")
+                    .args(["-u", udid, &tmp_str])
+                    .timeout(Duration::from_secs(20)),
+            )
+            .await;
+
+        match fallback_out {
+            Ok(out) if out.success() => {
+                if let Some(bytes) = read_screenshot_bytes(&tmp, &out.stdout) {
+                    return Ok(bytes);
+                }
+                bail!(
+                    "real iOS screenshot failed (devicectl: {devicectl_err}; idevicescreenshot produced no valid image)"
+                )
+            }
+            Ok(out) => {
+                let fb_err = out.stderr_str().trim().to_string();
+                bail!("real iOS screenshot failed (devicectl: {devicectl_err}; idevicescreenshot: {fb_err})")
+            }
+            Err(e) => {
+                bail!("real iOS screenshot failed (devicectl: {devicectl_err}; idevicescreenshot: {e:#})")
+            }
+        }
+    }
+
     pub async fn screenshot(&self, d: &DeviceInfo) -> Result<Vec<u8>> {
         if d.kind == DeviceKind::Real {
-            bail!("screenshots of real iPhones go through agent-device (lease with agent_device)");
+            return self.capture_real_screenshot(&d.serial).await;
         }
         let r = self
             .rpc(
@@ -573,4 +655,27 @@ impl Ios {
             .ok_or_else(|| anyhow!("no image data"))?;
         Ok(base64::engine::general_purpose::STANDARD.decode(data)?)
     }
+}
+
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn is_png_or_jpeg(bytes: &[u8]) -> bool {
+    const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
+    const JPEG_MAGIC: &[u8] = &[0xff, 0xd8, 0xff];
+    bytes.starts_with(PNG_MAGIC) || bytes.starts_with(JPEG_MAGIC)
+}
+
+fn read_screenshot_bytes(path: &std::path::Path, stdout: &[u8]) -> Option<Vec<u8>> {
+    if let Ok(bytes) = std::fs::read(path)
+        && is_png_or_jpeg(&bytes)
+    {
+        return Some(bytes);
+    }
+    is_png_or_jpeg(stdout).then(|| stdout.to_vec())
 }
