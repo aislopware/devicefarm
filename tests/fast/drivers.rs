@@ -37,15 +37,17 @@ use farm::agent::stream::{
     parse_input_frame, parse_screen_dimensions, take_len_prefixed, translate_android_input,
 };
 use farm::api::FarmClient;
-use farm::doctor::{CheckStatus, parse_df_avail_kib, parse_fseventsd_rss_kib, run_doctor};
+use farm::doctor::{CheckStatus, parse_df_avail_kib, parse_fseventsd_rss_kib, run_doctor, summarize_hub_agents};
 use farm::local::{
     list_baselines, mark_stale_baselines, nuke, paths_for_root, remove_baseline, render_launchd_plist,
     render_systemd_unit, save_baseline, validate_baseline_name,
 };
 use farm::mcp::{McpState, handle_rpc};
-use farm::passthrough::{build_adb_args, build_simctl_args};
-use farm::proto::{DeviceState, LeaseMode, LeaseOptions, Platform};
-use farm::setup::{SetupTarget, instructions_json, instructions_markdown, run_setup_in, skill_markdown};
+use farm::passthrough::{build_ad_args, build_adb_args, build_simctl_args};
+use farm::proto::{AgentStatus, DeviceCapabilities, DeviceState, LeaseMode, LeaseOptions, Platform, StatusView};
+use farm::setup::{
+    SetupTarget, instructions_json, instructions_markdown, mcp_snippet_text_for, run_setup_in, skill_markdown,
+};
 
 use crate::common::{BASE_TS, android_device, ios_real_device, ios_sim_device, synthetic_png};
 
@@ -882,12 +884,12 @@ async fn doctor_setup_local_and_mcp_unit_flows() {
 
     // 2. Setup dry-run vs real write in tempdir.
     assert!(instructions_markdown().contains("farm run"));
-    assert_eq!(instructions_json()["mcp_tools"].as_array().unwrap().len(), 7);
+    assert_eq!(instructions_json()["mcp_tools"].as_array().unwrap().len(), 18);
     assert!(skill_markdown().starts_with("---\nname: farm\n"));
 
     let fake_home = tempfile::tempdir().unwrap();
     let dry = run_setup_in(fake_home.path(), &[], true).unwrap();
-    assert_eq!(dry.len(), 3);
+    assert_eq!(dry.len(), 4);
     assert!(dry.iter().all(|r| !r.written && r.dry_run));
 
     let real = run_setup_in(fake_home.path(), &[SetupTarget::Onicode, SetupTarget::Codex], false).unwrap();
@@ -951,12 +953,44 @@ async fn doctor_setup_local_and_mcp_unit_flows() {
     let tools = handle_rpc(&mut mcp, r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#)
         .await
         .unwrap();
-    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 7);
+    let tool_arr = tools["result"]["tools"].as_array().unwrap();
+    assert_eq!(tool_arr.len(), 18);
+    assert!(
+        tool_arr
+            .iter()
+            .all(|t| t.get("annotations").is_some() && t.get("outputSchema").is_some())
+    );
 
     let res_list = handle_rpc(&mut mcp, r#"{"jsonrpc":"2.0","id":4,"method":"resources/list"}"#)
         .await
         .unwrap();
-    assert_eq!(res_list["result"]["resources"][0]["uri"], "farm://instructions");
+    let res_arr = res_list["result"]["resources"].as_array().unwrap();
+    assert_eq!(res_arr.len(), 6);
+    assert_eq!(res_arr[0]["uri"], "farm://instructions");
+
+    let prompt_list = handle_rpc(&mut mcp, r#"{"jsonrpc":"2.0","id":41,"method":"prompts/list"}"#)
+        .await
+        .unwrap();
+    assert_eq!(prompt_list["result"]["prompts"].as_array().unwrap().len(), 3);
+
+    // 5. Codex TOML snippet + doctor hub agent drift summary.
+    let codex_toml = mcp_snippet_text_for(SetupTarget::Codex);
+    assert!(codex_toml.contains("[mcp_servers.farm]"));
+    let drift_status = StatusView {
+        version: "0.3.0".into(),
+        agents: vec![AgentStatus {
+            id: "old-host".into(),
+            hostname: "old-host".into(),
+            version: Some("0.3.0".into()),
+            agent_device_version: Some("0.21.44".into()),
+            capabilities: DeviceCapabilities::default(),
+            drained: false,
+            drain_note: None,
+        }],
+        queue: 0,
+        victorialogs: None,
+    };
+    assert_eq!(summarize_hub_agents(&drift_status).status, CheckStatus::Warn);
 
     let res_read = handle_rpc(
         &mut mcp,
@@ -994,4 +1028,39 @@ async fn doctor_setup_local_and_mcp_unit_flows() {
 
     // Silence unused imports if helper only needed for typing.
     let _ = (ios_sim_device, ios_real_device);
+}
+
+#[rstest]
+#[case(&["snapshot", "--json"], true)]
+#[case(&["tap", "120", "340"], true)]
+#[case(&["type", "--", "--serial", "literal"], true)]
+#[case(&[], false)]
+#[case(&["connect", "proxy"], false)]
+#[case(&["disconnect"], false)]
+#[case(&["daemon", "stop"], false)]
+#[case(&["proxy"], false)]
+#[case(&["serve"], false)]
+#[case(&["doctor"], false)]
+#[case(&["setup"], false)]
+#[case(&["upgrade"], false)]
+#[case(&["snapshot", "--daemon-base-url", "http://evil"], false)]
+#[case(&["snapshot", "--daemon-auth-token=secret"], false)]
+#[case(&["snapshot", "--session", "other"], false)]
+#[case(&["snapshot", "--state-dir", "/tmp/evil"], false)]
+#[case(&["snapshot", "--udid", "OTHER"], false)]
+#[case(&["snapshot", "--serial", "OTHER"], false)]
+#[case(&["snapshot", "--device", "OTHER"], false)]
+#[case(&["snapshot", "--ios-simulator-device-set", "/tmp/other"], false)]
+#[case(&["snapshot", "--platform", "macos"], false)]
+#[case(&["snapshot", "-s", "OTHER"], false)]
+#[case(&["snapshot", "-u", "OTHER"], false)]
+fn passthrough_ad_security_matrix(#[case] args: &[&str], #[case] allowed: bool) {
+    let res = build_ad_args("l-99", "/tmp/farm-ad-l-99", &svec(args));
+    assert_eq!(res.is_ok(), allowed, "args={args:?}, res={res:?}");
+    if let Ok(built) = res {
+        assert_eq!(built[0], "--session");
+        assert_eq!(built[1], "farm-l-99");
+        assert_eq!(built[2], "--state-dir");
+        assert_eq!(built[3], "/tmp/farm-ad-l-99");
+    }
 }

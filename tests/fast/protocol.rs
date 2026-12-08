@@ -233,7 +233,7 @@ fn v2_dtos_roundtrip_cleanly() {
             model_runtimes: BTreeMap::from([("iPhone 16".into(), vec!["18.5".into()])]),
             model_classes: BTreeMap::from([("iPhone 16".into(), "phone".into())]),
             model_workers: BTreeMap::from([("iPhone 16".into(), vec!["agent-1".into()])]),
-            virtual_devices: true,
+            virtual_devices: None,
         }],
         templates: vec![CatalogTemplate {
             id: "ios-sim:iPhone-16:iOS-18-5".into(),

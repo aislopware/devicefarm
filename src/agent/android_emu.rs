@@ -952,6 +952,30 @@ impl AndroidEmu {
         Ok(out.stdout)
     }
 
+    /// Capture recent emulator logcat output (`adb -P <port> -s <serial> logcat -d -t <lines>`).
+    pub async fn logs(&self, d: &DeviceInfo, lines: u32, filter: Option<&str>) -> Result<String> {
+        let limit = lines.clamp(1, 10_000);
+        let limit_str = limit.to_string();
+        let (port, serial) = self.active_target(d).await;
+        let out = self
+            .adb_run(
+                port,
+                &["-s", &serial, "logcat", "-d", "-t", &limit_str],
+                Duration::from_secs(20),
+            )
+            .await
+            .context("emulator logcat")?;
+        if !out.success() {
+            bail!("emulator logcat failed: {}", out.stderr_str().trim());
+        }
+        Ok(super::stream::filter_and_cap_logs(
+            &out.stdout_str(),
+            limit,
+            filter,
+            super::stream::MAX_LOGS_BYTES,
+        ))
+    }
+
     /// Serve the adbd wire bridge for an emulator, routing to whichever ADB server port owns it.
     pub async fn serve_adb_bridge<S>(&self, io: S, d: &DeviceInfo) -> Result<()>
     where
@@ -1323,4 +1347,46 @@ where
     drop(b);
     let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::runner::{CommandOutput, FakeRunner};
+
+    #[tokio::test]
+    async fn android_emu_logs_uses_isolated_adb_port() {
+        let runner = Arc::new(FakeRunner::new());
+        runner.on_prefix(
+            "adb",
+            &["-P", "5038", "-s", "emulator-5586", "logcat", "-d", "-t", "25"],
+            CommandOutput::ok("I/Sys: boot ok\nW/App: slow frame\n"),
+        );
+        let cfg = AndroidEmuConfig {
+            adb_bin: Some("adb".into()),
+            adb_server_port: 5038,
+            ..AndroidEmuConfig::default()
+        };
+        let drv = AndroidEmu::with_runner(cfg, runner, "agent-emu".into());
+        let mut props = BTreeMap::new();
+        props.insert("adb_server_port".into(), "5038".into());
+        let dev = DeviceInfo {
+            id: "android-emu-Pixel_9".into(),
+            platform: Platform::Android,
+            kind: DeviceKind::Virtual,
+            driver: Some(DriverKind::AndroidEmulator),
+            serial: "emulator-5586".into(),
+            model: "Pixel 9".into(),
+            name: "Pixel_9".into(),
+            os_version: "15".into(),
+            class: Some("phone".into()),
+            state: DeviceState::Ready,
+            detail: None,
+            tags: Vec::new(),
+            capabilities: DeviceCapabilities::default(),
+            props,
+        };
+        let out = drv.logs(&dev, 25, Some("SLOW")).await.unwrap();
+        assert_eq!(out, "W/App: slow frame\n");
+    }
 }

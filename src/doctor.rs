@@ -6,6 +6,8 @@ use std::time::Duration;
 use serde::Serialize;
 
 use crate::agent::runner::{CommandRunner, CommandSpec};
+use crate::api::FarmClient;
+use crate::hub::streams::agent_device_supports_checked_rpc;
 use crate::local::{self, LocalPaths};
 
 /// Two GiB RSS threshold (in KiB) for flagging macOS `fseventsd` leaks caused by simulator churn.
@@ -532,14 +534,153 @@ fn check_orphans(paths: &LocalPaths, purge_orphans: bool) -> (DoctorCheck, Vec<S
     )
 }
 
-/// Run all host & local-daemon diagnostic checks.
+/// Summarize connected hub agent health (drained hosts and `agent-device` version drift).
+pub fn summarize_hub_agents(st: &crate::proto::StatusView) -> DoctorCheck {
+    if st.agents.is_empty() {
+        return DoctorCheck {
+            name: "hub-agents".into(),
+            status: CheckStatus::Warn,
+            detail: format!("hub v{} has 0 connected device host agents", st.version),
+            fix: Some("join a host with `farm agent join` or check the agent service".into()),
+        };
+    }
+    let drained: Vec<String> = st
+        .agents
+        .iter()
+        .filter(|a| a.drained)
+        .map(|a| match a.drain_note.as_deref().filter(|s| !s.trim().is_empty()) {
+            Some(note) => format!("{} ({note})", a.id),
+            None => a.id.clone(),
+        })
+        .collect();
+    let old_ad: Vec<String> = st
+        .agents
+        .iter()
+        .filter_map(|a| {
+            let ver = a.agent_device_version.as_deref()?;
+            (!agent_device_supports_checked_rpc(Some(ver))).then(|| format!("{} ({ver})", a.id))
+        })
+        .collect();
+    if drained.is_empty() && old_ad.is_empty() {
+        return DoctorCheck {
+            name: "hub-agents".into(),
+            status: CheckStatus::Ok,
+            detail: format!(
+                "hub v{}: {} agent(s) active, queue={}",
+                st.version,
+                st.agents.len(),
+                st.queue
+            ),
+            fix: None,
+        };
+    }
+    let mut notes = Vec::new();
+    let mut hints = Vec::new();
+    if !drained.is_empty() {
+        notes.push(format!("drained: {}", drained.join(", ")));
+        hints.push("undrain ready hosts with `farm hub undrain <id>`");
+    }
+    if !old_ad.is_empty() {
+        notes.push(format!(
+            "agent-device < 0.21.46 (no native /rpc/checked): {}",
+            old_ad.join(", ")
+        ));
+        hints.push("upgrade `agent-device` to >= 0.21.46 on those hosts");
+    }
+    DoctorCheck {
+        name: "hub-agents".into(),
+        status: CheckStatus::Warn,
+        detail: format!(
+            "hub v{} ({} agent(s)): {}",
+            st.version,
+            st.agents.len(),
+            notes.join("; ")
+        ),
+        fix: Some(hints.join("; ")),
+    }
+}
+
+async fn check_hub(client: &FarmClient) -> Vec<DoctorCheck> {
+    let base = client.base_url();
+    let probe = tokio::time::timeout(Duration::from_secs(5), async {
+        let who = client.whoami().await;
+        let status = client.status().await;
+        (who, status)
+    })
+    .await;
+
+    let Ok((who_res, status_res)) = probe else {
+        return vec![DoctorCheck {
+            name: "hub-connectivity".into(),
+            status: CheckStatus::Warn,
+            detail: format!("{base} timed out after 5s"),
+            fix: Some("check network/Tailscale connectivity or switch with `farm use local`".into()),
+        }];
+    };
+
+    let mut out = Vec::with_capacity(2);
+    match who_res {
+        Ok(w) => {
+            out.push(DoctorCheck {
+                name: "hub-connectivity".into(),
+                status: CheckStatus::Ok,
+                detail: format!(
+                    "{base} reachable as {} ({}, admin={}, max_leases={})",
+                    w.principal, w.kind, w.admin, w.limits.max_leases
+                ),
+                fix: None,
+            });
+        }
+        Err(e) if e.is_unauthorized() || e.status == 403 => {
+            out.push(DoctorCheck {
+                name: "hub-connectivity".into(),
+                status: CheckStatus::Fail,
+                detail: format!("{base} rejected credentials ({}): {}", e.code, e.message),
+                fix: Some("update credentials with `farm join` or pass `--token` / `FARM_TOKEN`".into()),
+            });
+        }
+        Err(e) => {
+            out.push(DoctorCheck {
+                name: "hub-connectivity".into(),
+                status: CheckStatus::Warn,
+                detail: format!("{base} unreachable: {}", e.message),
+                fix: Some("check network/Tailscale connectivity or switch with `farm use local`".into()),
+            });
+            return out;
+        }
+    }
+
+    match status_res {
+        Ok(st) => out.push(summarize_hub_agents(&st)),
+        Err(e) => out.push(DoctorCheck {
+            name: "hub-agents".into(),
+            status: CheckStatus::Warn,
+            detail: format!("could not inspect hub status: {}", e.message),
+            fix: None,
+        }),
+    }
+    out
+}
+
+/// Run all host & local-daemon diagnostic checks (deterministic without network hub probes).
+pub async fn run_doctor(
+    runner: &dyn CommandRunner,
+    paths: &LocalPaths,
+    fix: bool,
+    purge_orphans: bool,
+) -> anyhow::Result<DoctorReport> {
+    run_doctor_with_hub(runner, paths, None, fix, purge_orphans).await
+}
+
+/// Run all host, local-daemon, and optional active hub connectivity/agent health checks.
 #[allow(
     clippy::unnecessary_wraps,
     reason = "public doctor API returns Result for extensibility"
 )]
-pub async fn run_doctor(
+pub async fn run_doctor_with_hub(
     runner: &dyn CommandRunner,
     paths: &LocalPaths,
+    hub_client: Option<&FarmClient>,
     fix: bool,
     purge_orphans: bool,
 ) -> anyhow::Result<DoctorReport> {
@@ -557,6 +698,72 @@ pub async fn run_doctor(
     ];
     let (orphan_check, purged) = check_orphans(paths, purge_orphans);
     checks.push(orphan_check);
+    if let Some(client) = hub_client {
+        checks.extend(check_hub(client).await);
+    }
     let ok = !checks.iter().any(|c| c.status == CheckStatus::Fail);
     Ok(DoctorReport { ok, checks, purged })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::{AgentStatus, DeviceCapabilities, StatusView};
+
+    #[test]
+    fn summarize_hub_agents_flags_drained_and_old_agent_device_versions() {
+        let empty = StatusView {
+            version: "0.2.2".into(),
+            agents: Vec::new(),
+            queue: 0,
+            victorialogs: None,
+        };
+        assert_eq!(summarize_hub_agents(&empty).status, CheckStatus::Warn);
+
+        let healthy = StatusView {
+            version: "0.2.2".into(),
+            agents: vec![AgentStatus {
+                id: "host-1".into(),
+                hostname: "host-1".into(),
+                version: Some("0.2.2".into()),
+                agent_device_version: Some("0.21.47".into()),
+                capabilities: DeviceCapabilities::default(),
+                drained: false,
+                drain_note: None,
+            }],
+            queue: 0,
+            victorialogs: None,
+        };
+        assert_eq!(summarize_hub_agents(&healthy).status, CheckStatus::Ok);
+
+        let drift = StatusView {
+            version: "0.2.2".into(),
+            agents: vec![
+                AgentStatus {
+                    id: "host-old".into(),
+                    hostname: "host-old".into(),
+                    version: Some("0.2.2".into()),
+                    agent_device_version: Some("0.21.44".into()),
+                    capabilities: DeviceCapabilities::default(),
+                    drained: false,
+                    drain_note: None,
+                },
+                AgentStatus {
+                    id: "host-maint".into(),
+                    hostname: "host-maint".into(),
+                    version: Some("0.2.2".into()),
+                    agent_device_version: Some("0.21.47".into()),
+                    capabilities: DeviceCapabilities::default(),
+                    drained: true,
+                    drain_note: Some("OS upgrade".into()),
+                },
+            ],
+            queue: 1,
+            victorialogs: None,
+        };
+        let chk = summarize_hub_agents(&drift);
+        assert_eq!(chk.status, CheckStatus::Warn);
+        assert!(chk.detail.contains("host-maint (OS upgrade)"));
+        assert!(chk.detail.contains("host-old (0.21.44)"));
+    }
 }

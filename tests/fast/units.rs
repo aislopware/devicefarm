@@ -379,6 +379,7 @@ fn adpolicy_pins_android_ios_and_batch_steps() {
         platform: Platform::Android,
         udid_or_serial: Some("TESTANDROID01".into()),
         name: "Pixel 9".into(),
+        ios_simulator_device_set: None,
     };
     let req = json!({
         "jsonrpc": "2.0",
@@ -409,6 +410,7 @@ fn adpolicy_pins_android_ios_and_batch_steps() {
         platform: Platform::Ios,
         udid_or_serial: Some("11111111-1111-4111-8111-111111111111".into()),
         name: "iPhone 16".into(),
+        ios_simulator_device_set: None,
     };
     let ios_req = json!({ "method": "agent_device.command", "params": {} });
     let ios_pinned: Value =
@@ -423,6 +425,7 @@ fn adpolicy_pins_android_ios_and_batch_steps() {
         platform: Platform::Ios,
         udid_or_serial: None,
         name: "vphone-1".into(),
+        ios_simulator_device_set: None,
     };
     let vp_pinned: Value =
         serde_json::from_slice(&pin_rpc(&serde_json::to_vec(&ios_req).unwrap(), &unnamed).unwrap()).unwrap();
@@ -751,7 +754,11 @@ fn client_pure_helpers() {
             screenshot_url: Some("https://farm.example.com/v1/leases/l-1/screenshot".into()),
         }),
     };
-    let env: BTreeMap<String, String> = lease_env_map(&lease, Some(&android_view));
+    let env: BTreeMap<String, String> = lease_env_map(&lease, Some(&android_view), Some("https://farm.example.com"));
+    assert_eq!(
+        env.get("FARM_HUB").map(String::as_str),
+        Some("https://farm.example.com")
+    );
     assert_eq!(env.get("FARM_LEASE").map(String::as_str), Some("l-1"));
     assert_eq!(
         env.get("ANDROID_SERIAL").map(String::as_str),
@@ -807,7 +814,11 @@ fn client_pure_helpers() {
             ..Access::default()
         }),
     };
-    let ios_env = lease_env_map(&ios_lease, Some(&sim_view));
+    let ios_env = lease_env_map(&ios_lease, Some(&sim_view), Some("http://127.0.0.1:8780"));
+    assert_eq!(
+        ios_env.get("FARM_HUB").map(String::as_str),
+        Some("http://127.0.0.1:8780")
+    );
     assert_eq!(
         ios_env.get("IOS_SIMULATOR_UDID").map(String::as_str),
         Some("11111111-1111-4111-8111-111111111111")

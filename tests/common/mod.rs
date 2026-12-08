@@ -826,6 +826,14 @@ async fn handle_fake_stream(
                 }
             }
         }
+        StreamKind::Logs { lines, filter, .. } => {
+            let text = format!(
+                "I/FakeAgent: lines={lines}\nE/FakeAgent: filter={}\n",
+                filter.as_deref().unwrap_or("none")
+            );
+            let _ = ws.send(WsMsg::Binary(text.into_bytes().into())).await;
+            let _ = ws.send(WsMsg::Close(None)).await;
+        }
         StreamKind::Adb => {
             let _ = ws.send(WsMsg::Close(None)).await;
         }

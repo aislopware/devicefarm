@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::Read as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{ExitCode, Stdio};
 use std::time::Duration;
 
@@ -14,20 +14,24 @@ use futures_util::future::join_all;
 use serde::Serialize;
 use serde_json::json;
 
-use crate::agent::runner::RealRunner;
+use crate::agent::runner::{CommandRunner as _, CommandSpec, RealRunner};
 use crate::api::{
     ApiError, AuditFilter, FarmClient, FarmConfig, HubProfile, HubSource, LeaseListFilter, UsageFilter,
     active_profile_name, config_path, derive_hub_name, load_config_from, masked_config_json, normalize_hub_url,
     resolve_target, resolve_target_with, save_config, validate_hub_name,
 };
-use crate::doctor::{CheckStatus, run_doctor};
+use crate::doctor::{CheckStatus, run_doctor_with_hub};
+use crate::hub::streams::sniff_image_content_type;
 use crate::local;
 use crate::mcp;
-use crate::passthrough::{PassthroughError, exec_adb, exec_simctl};
+use crate::passthrough::{
+    PassthroughError, build_ad_args, disconnect_adb, ensure_adb_connected, exec_ad, exec_adb, exec_simctl,
+    is_bridge_adb_target, run_adb_captured, run_simctl_captured,
+};
 use crate::proto::{DeviceKind, DeviceView, DriverKind, LeaseMode, LeaseRequest, LeaseView, Platform};
-use crate::setup::{SetupTarget, instructions_json, instructions_markdown, run_setup};
+use crate::setup::{SetupTarget, instructions_json, instructions_markdown, run_setup_with_mcp};
 use crate::tui::{self, TuiArgs};
-use crate::util::{fmt_ts, local_state_dir};
+use crate::util::{fmt_ts, is_loopback_url, local_state_dir};
 
 #[derive(Args, Debug, Clone)]
 pub struct Conn {
@@ -84,17 +88,45 @@ pub enum Cmd {
         #[arg(short = 'm', long)]
         minutes: Option<u32>,
     },
-    /// Print shell exports (or JSON map with --json) for a lease.
-    Env { id: String },
-    /// Save a PNG screenshot of a leased device or lease id.
+    /// Print shell exports (or JSON map with --json) for a lease (defaults to $FARM_LEASE or single active lease).
+    Env { id: Option<String> },
+    /// Save a PNG screenshot of a leased device or lease id (defaults to $FARM_LEASE or single active lease).
     Screenshot {
-        /// Lease id or device id.
-        target: String,
+        /// Optional lease id or device id (defaults to $FARM_LEASE or your single active lease).
+        target: Option<String>,
         #[arg(short, long, default_value = "screen.png")]
         out: String,
         /// Open the saved screenshot in the system viewer.
         #[arg(long)]
         open: bool,
+    },
+    /// Fetch recent device logs for an active lease (`adb logcat`, `simctl log show`, or vphone).
+    Logs {
+        /// Active lease id (defaults to $FARM_LEASE or your single active lease).
+        #[arg(long)]
+        lease: Option<String>,
+        /// Number of trailing log lines to return.
+        #[arg(short = 'n', long, default_value_t = 200)]
+        lines: u32,
+        /// Optional case-insensitive substring filter.
+        #[arg(long)]
+        filter: Option<String>,
+    },
+    /// Install an app artifact (`.apk`, `.app`, or `.ipa`) onto an active leased device.
+    Install {
+        /// Active lease id (defaults to $FARM_LEASE or your single active lease).
+        #[arg(long)]
+        lease: Option<String>,
+        /// Local path to `.apk`, `.app`, or `.ipa`.
+        path: PathBuf,
+    },
+    /// Open a URL or deep link on an active leased device.
+    Open {
+        /// Active lease id (defaults to $FARM_LEASE or your single active lease).
+        #[arg(long)]
+        lease: Option<String>,
+        /// URL or deep link (e.g. `https://example.com` or `myapp://home`).
+        url: String,
     },
     /// Query the audit log.
     Audit(AuditArgs),
@@ -104,14 +136,21 @@ pub enum Cmd {
     Disable { device: String, note: Option<String> },
     /// Admin: return a device to rotation.
     Enable { device: String },
-    /// Run a guarded `xcrun simctl` command scoped to an active iOS lease.
+    /// Run a guarded `agent-device` command scoped to an active lease.
+    Ad {
+        #[arg(long)]
+        lease: Option<String>,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
+        args: Vec<String>,
+    },
+    /// Run a guarded `xcrun simctl` command scoped to a local iOS Simulator lease.
     Simctl {
         #[arg(long)]
         lease: Option<String>,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         args: Vec<String>,
     },
-    /// Run a guarded `adb` command scoped to an active Android lease.
+    /// Run a guarded `adb` command scoped to an active Android lease (auto-connects remote bridges).
     Adb {
         #[arg(long)]
         lease: Option<String>,
@@ -148,7 +187,7 @@ pub enum Cmd {
     Mcp,
     /// Print concise operating instructions for AI coding agents.
     Instructions,
-    /// Install the `farm` SKILL.md and print MCP setup snippets for Onicode, Claude Code, and Codex.
+    /// Install the `farm` SKILL.md and print/install MCP setup for Onicode, Claude Code, Codex, and Antigravity.
     Setup {
         /// One or more targets (defaults to all targets).
         #[arg(long, value_enum)]
@@ -156,6 +195,9 @@ pub enum Cmd {
         /// Preview paths and snippets without writing files.
         #[arg(long)]
         dry_run: bool,
+        /// Also register the `farm` MCP server in each target's MCP configuration file.
+        #[arg(long)]
+        install_mcp: bool,
     },
     /// Print sha256 of a token read from stdin (for hub.toml config).
     HashToken,
@@ -260,6 +302,9 @@ pub struct LeaseSelectorArgs {
     /// Required capabilities or device tags (comma-separated or repeatable).
     #[arg(long, value_delimiter = ',')]
     pub requires: Vec<String>,
+    /// Device id(s), serial(s), or name(s) to exclude from allocation (comma-separated or repeatable).
+    #[arg(long, value_delimiter = ',')]
+    pub exclude: Vec<String>,
     /// Destroy/reset virtual device state on release.
     #[arg(long, alias = "clean")]
     pub ephemeral: bool,
@@ -823,9 +868,32 @@ pub fn parse_range_secs(spec: &str) -> Result<i64, String> {
     n.checked_mul(mult).ok_or_else(|| format!("range `{spec}` overflows"))
 }
 
+fn map_passthrough_anyhow(e: anyhow::Error) -> CliError {
+    if let Some(pe) = e.downcast_ref::<PassthroughError>() {
+        return CliError {
+            code: pe.code.into(),
+            message: pe.message.clone(),
+            hint: None,
+            exit_code: 2,
+        };
+    }
+    CliError::from(e)
+}
+
 /// Build the full map of environment variables exported for a lease.
-pub fn lease_env_map(lease: &LeaseView, device: Option<&DeviceView>) -> BTreeMap<String, String> {
+///
+/// Always exports `FARM_HUB` when `hub_url` is provided, and ONLY exports local agent host
+/// properties (`ANDROID_ADB_SERVER_PORT`, `SIMCTL_DEVICE_SET`) when targeting a loopback daemon
+/// (and for Android, when NOT using a TCP `host:port` bridge).
+pub fn lease_env_map(
+    lease: &LeaseView,
+    device: Option<&DeviceView>,
+    hub_url: Option<&str>,
+) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
+    if let Some(url) = hub_url.map(str::trim).filter(|s| !s.is_empty()) {
+        env.insert("FARM_HUB".into(), url.trim_end_matches('/').to_string());
+    }
     env.insert("FARM_LEASE".into(), lease.id.clone());
     env.insert("FARM_DEVICE".into(), lease.device_id.clone());
     if let Some(a) = &lease.access {
@@ -853,11 +921,18 @@ pub fn lease_env_map(lease: &LeaseView, device: Option<&DeviceView>) -> BTreeMap
             }
         }
     }
-    if let Some(dev) = device {
-        if let Some(set) = dev.info.props.get("simctl_device_set") {
+    let is_local_hub = hub_url.is_some_and(is_loopback_url);
+    if is_local_hub && let Some(dev) = device {
+        if dev.info.platform == Platform::Ios
+            && let Some(set) = dev.info.props.get("simctl_device_set")
+        {
             env.insert("SIMCTL_DEVICE_SET".into(), set.clone());
         }
-        if let Some(port) = dev.info.props.get("adb_server_port") {
+        let is_bridged = env.get("ANDROID_SERIAL").is_some_and(|s| is_bridge_adb_target(s));
+        if dev.info.platform == Platform::Android
+            && !is_bridged
+            && let Some(port) = dev.info.props.get("adb_server_port")
+        {
             env.insert("ANDROID_ADB_SERVER_PORT".into(), port.clone());
         }
     }
@@ -986,22 +1061,14 @@ fn build_lease_request(sel: &LeaseSelectorArgs) -> CliResult<LeaseRequest> {
         label: sel.label.clone(),
         lease_id: sel.lease_id.clone(),
         requester: Some(resolve_requester(sel.agent_id.as_deref())),
+        exclude_devices: sel.exclude.clone(),
     })
 }
 
-async fn adb_connect(target: &str) -> CliResult<()> {
-    let out = tokio::process::Command::new("adb")
-        .args(["connect", target])
-        .output()
+async fn connect_adb_bridge(target: &str) -> CliResult<()> {
+    ensure_adb_connected(&RealRunner, target)
         .await
-        .map_err(|e| CliError::internal(format!("spawn adb connect: {e}")))?;
-    // Keep stdout clean for `eval "$(farm lease --connect --env)"`.
-    let text = String::from_utf8_lossy(&out.stdout);
-    eprint!("{text}");
-    if !out.status.success() || !text.contains("connected to") {
-        return Err(CliError::internal(format!("adb connect {target} failed")));
-    }
-    Ok(())
+        .map_err(|e| CliError::internal(format!("adb connect {target}: {e:#}")))
 }
 
 async fn pid_alive(pid: u32) -> bool {
@@ -1112,26 +1179,34 @@ async fn run_inner(conn: Conn, cmd: Cmd) -> CliResult<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Setup { target, dry_run } => {
-            let results = run_setup(&target, dry_run)?;
+        Cmd::Setup {
+            target,
+            dry_run,
+            install_mcp,
+        } => {
+            let results = run_setup_with_mcp(&target, dry_run, install_mcp)?;
             if want_json {
                 print_json(&results)?;
             } else {
                 for r in &results {
                     let verb = if r.dry_run { "would write" } else { "wrote" };
                     println!("{}: {verb} {}", r.target.as_str(), r.skill_path);
-                }
-                if let Some(first) = results.first() {
-                    println!(
-                        "\nMCP config snippet:\n{}",
-                        serde_json::to_string_pretty(&first.mcp_snippet).unwrap_or_default()
-                    );
+                    if let Some(mcp_path) = &r.mcp_config_path {
+                        println!("  mcp config: {verb} {mcp_path}");
+                    }
+                    if let Some(cli) = &r.mcp_cli_command {
+                        println!("  register MCP via CLI: {cli}");
+                    }
+                    println!("  MCP config snippet ({}):", r.target.as_str());
+                    for line in r.mcp_snippet_text.lines() {
+                        println!("    {line}");
+                    }
                 }
             }
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Daemon { action } => cmd_daemon(action, want_json).await,
-        Cmd::Doctor { fix, purge_orphans } => cmd_doctor(fix, purge_orphans, want_json).await,
+        Cmd::Doctor { fix, purge_orphans } => cmd_doctor(&conn, fix, purge_orphans).await,
         Cmd::Nuke {
             delete_devices,
             platform,
@@ -1294,13 +1369,17 @@ async fn run_inner(conn: Conn, cmd: Cmd) -> CliResult<ExitCode> {
         }
         Cmd::Env { id } => {
             let client = resolve_client(&conn).await?;
-            let l = client.get_lease(&id).await?;
+            let l = if let Some(lid) = id.as_deref() {
+                client.get_lease(lid).await?
+            } else {
+                resolve_active_lease(&client, None, None).await?
+            };
             let dev = client
                 .devices()
                 .await
                 .ok()
                 .and_then(|ds| ds.into_iter().find(|d| d.info.id == l.device_id));
-            let map = lease_env_map(&l, dev.as_ref());
+            let map = lease_env_map(&l, dev.as_ref(), Some(client.base_url()));
             if want_json {
                 print_json(&map)?;
             } else {
@@ -1308,7 +1387,10 @@ async fn run_inner(conn: Conn, cmd: Cmd) -> CliResult<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Screenshot { target, out, open } => cmd_screenshot(&conn, &target, &out, open).await,
+        Cmd::Screenshot { target, out, open } => cmd_screenshot(&conn, target.as_deref(), &out, open).await,
+        Cmd::Logs { lease, lines, filter } => cmd_logs(&conn, lease.as_deref(), lines, filter.as_deref()).await,
+        Cmd::Install { lease, path } => Box::pin(cmd_install(&conn, lease.as_deref(), &path)).await,
+        Cmd::Open { lease, url } => Box::pin(cmd_open(&conn, lease.as_deref(), &url)).await,
         Cmd::Audit(args) => cmd_audit(&conn, args).await,
         Cmd::Usage(args) => cmd_usage(&conn, args).await,
         Cmd::Disable { device, note } => {
@@ -1331,6 +1413,7 @@ async fn run_inner(conn: Conn, cmd: Cmd) -> CliResult<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        Cmd::Ad { lease, args } => cmd_ad(&conn, lease.as_deref(), &args).await,
         Cmd::Simctl { lease, args } => cmd_simctl(&conn, lease.as_deref(), &args).await,
         Cmd::Adb { lease, args } => cmd_adb(&conn, lease.as_deref(), &args).await,
         Cmd::Baseline { action } => cmd_baseline(&conn, action).await,
@@ -1513,10 +1596,16 @@ async fn cmd_lease(conn: &Conn, args: LeaseArgs) -> CliResult<ExitCode> {
     let client = resolve_client(conn).await?;
     let req = build_lease_request(&args.sel)?;
     let lease = client.create_lease(&req, args.sel.idempotency_key.as_deref()).await?;
+    let bridged_adb = lease
+        .access
+        .as_ref()
+        .and_then(|a| a.adb.as_deref())
+        .filter(|s| is_bridge_adb_target(s))
+        .map(str::to_string);
     if args.sel.connect
         && let Some(adb) = lease.access.as_ref().and_then(|a| a.adb.as_deref())
     {
-        adb_connect(adb).await?;
+        connect_adb_bridge(adb).await?;
     }
     let dev = client
         .devices()
@@ -1524,7 +1613,10 @@ async fn cmd_lease(conn: &Conn, args: LeaseArgs) -> CliResult<ExitCode> {
         .ok()
         .and_then(|ds| ds.into_iter().find(|d| d.info.id == lease.device_id));
     if args.env {
-        println!("{}", format_shell_exports(&lease_env_map(&lease, dev.as_ref())));
+        println!(
+            "{}",
+            format_shell_exports(&lease_env_map(&lease, dev.as_ref(), Some(client.base_url())))
+        );
     } else if conn.json {
         print_json(&lease)?;
     } else {
@@ -1583,6 +1675,9 @@ async fn cmd_lease(conn: &Conn, args: LeaseArgs) -> CliResult<ExitCode> {
     if !lease_lost {
         let _ = client.release_lease(&lease.id, false).await;
     }
+    if let Some(adb) = bridged_adb.as_deref() {
+        disconnect_adb(&RealRunner, adb).await;
+    }
     Ok(if lease_lost {
         ExitCode::from(14)
     } else {
@@ -1598,12 +1693,23 @@ async fn cmd_run(conn: &Conn, args: RunArgs) -> CliResult<ExitCode> {
     let req = build_lease_request(&args.sel)?;
     let lease = client.create_lease(&req, args.sel.idempotency_key.as_deref()).await?;
 
-    if args.sel.connect
-        && let Some(adb) = lease.access.as_ref().and_then(|a| a.adb.as_deref())
-        && let Err(e) = adb_connect(adb).await
-    {
-        let _ = client.release_lease(&lease.id, args.stop).await;
-        return Err(e);
+    let bridged_adb = lease
+        .access
+        .as_ref()
+        .and_then(|a| a.adb.as_deref())
+        .filter(|s| is_bridge_adb_target(s))
+        .map(str::to_string);
+    if let Some(adb) = lease.access.as_ref().and_then(|a| a.adb.as_deref()) {
+        if args.sel.connect {
+            if let Err(e) = connect_adb_bridge(adb).await {
+                let _ = client.release_lease(&lease.id, args.stop).await;
+                return Err(e);
+            }
+        } else if is_bridge_adb_target(adb)
+            && let Err(e) = connect_adb_bridge(adb).await
+        {
+            eprintln!("warn: automatic adb connect {adb} skipped: {}", e.message);
+        }
     }
 
     let dev = client
@@ -1611,7 +1717,7 @@ async fn cmd_run(conn: &Conn, args: RunArgs) -> CliResult<ExitCode> {
         .await
         .ok()
         .and_then(|ds| ds.into_iter().find(|d| d.info.id == lease.device_id));
-    let env_map = lease_env_map(&lease, dev.as_ref());
+    let env_map = lease_env_map(&lease, dev.as_ref(), Some(client.base_url()));
 
     let mut command = tokio::process::Command::new(prog);
     command
@@ -1624,6 +1730,9 @@ async fn cmd_run(conn: &Conn, args: RunArgs) -> CliResult<ExitCode> {
         Ok(c) => c,
         Err(e) => {
             let _ = client.release_lease(&lease.id, args.stop).await;
+            if let Some(adb) = bridged_adb.as_deref() {
+                disconnect_adb(&RealRunner, adb).await;
+            }
             return Err(CliError::internal(format!("spawn `{prog}`: {e}")));
         }
     };
@@ -1681,6 +1790,9 @@ async fn cmd_run(conn: &Conn, args: RunArgs) -> CliResult<ExitCode> {
 
     renew_task.abort();
     let _ = client.release_lease(&lease.id, args.stop).await;
+    if let Some(adb) = bridged_adb.as_deref() {
+        disconnect_adb(&RealRunner, adb).await;
+    }
     Ok(exit_code)
 }
 
@@ -1749,7 +1861,19 @@ async fn cmd_leases(conn: &Conn, args: LeasesArgs) -> CliResult<ExitCode> {
 async fn cmd_release(conn: &Conn, args: ReleaseArgs) -> CliResult<ExitCode> {
     let client = resolve_client(conn).await?;
     if let Some(run_id) = args.run {
+        let bridged_targets: Vec<String> = client
+            .leases(&LeaseListFilter::default())
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|l| l.ended_at.is_none() && l.run_id.as_deref() == Some(run_id.as_str()))
+            .filter_map(|l| l.access.and_then(|a| a.adb))
+            .filter(|adb| is_bridge_adb_target(adb))
+            .collect();
         let res = client.release_run(&run_id, args.stop).await?;
+        for addr in bridged_targets {
+            disconnect_adb(&RealRunner, &addr).await;
+        }
         if conn.json {
             print_json(&res)?;
         } else {
@@ -1765,20 +1889,32 @@ async fn cmd_release(conn: &Conn, args: ReleaseArgs) -> CliResult<ExitCode> {
     let Some(id) = args.id else {
         return Err(CliError::invalid("pass a lease id, `all`, or `--run <run-id>`"));
     };
-    let ids: Vec<String> = if id == "all" {
+    let targets: Vec<(String, Option<String>)> = if id == "all" {
         client
             .leases(&LeaseListFilter::default())
             .await?
             .into_iter()
             .filter(|l| l.ended_at.is_none())
-            .map(|l| l.id)
+            .map(|l| {
+                let adb = l.access.and_then(|a| a.adb).filter(|s| is_bridge_adb_target(s));
+                (l.id, adb)
+            })
             .collect()
     } else {
-        vec![id]
+        let adb = client
+            .get_lease(&id)
+            .await
+            .ok()
+            .and_then(|l| l.access.and_then(|a| a.adb))
+            .filter(|s| is_bridge_adb_target(s));
+        vec![(id, adb)]
     };
-    let mut released = Vec::with_capacity(ids.len());
-    for lid in ids {
+    let mut released = Vec::with_capacity(targets.len());
+    for (lid, bridged_adb) in targets {
         client.release_lease(&lid, args.stop).await?;
+        if let Some(addr) = bridged_adb.as_deref() {
+            disconnect_adb(&RealRunner, addr).await;
+        }
         released.push(lid);
     }
     if conn.json {
@@ -1791,22 +1927,65 @@ async fn cmd_release(conn: &Conn, args: ReleaseArgs) -> CliResult<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-async fn cmd_screenshot(conn: &Conn, target: &str, out: &str, open: bool) -> CliResult<ExitCode> {
+async fn cmd_screenshot(conn: &Conn, target: Option<&str>, out: &str, open: bool) -> CliResult<ExitCode> {
     let client = resolve_client(conn).await?;
-    let bytes = match client.lease_screenshot(target).await {
-        Ok(b) => b,
-        Err(e) if e.is_not_found() => client.screenshot(target).await?,
-        Err(e) => return Err(e.into()),
+    let (bytes, resolved_target, lease_id, device_id) = if let Some(t) = target.map(str::trim).filter(|s| !s.is_empty())
+    {
+        match client.lease_screenshot(t).await {
+            Ok(b) => {
+                let dev_id = client.get_lease(t).await.ok().map(|l| l.device_id);
+                (b, t.to_string(), Some(t.to_string()), dev_id)
+            }
+            Err(e) if e.is_not_found() => {
+                let b = client.screenshot(t).await?;
+                (b, t.to_string(), None, Some(t.to_string()))
+            }
+            Err(e) => return Err(e.into()),
+        }
+    } else {
+        let lease = resolve_active_lease(&client, None, None).await?;
+        let b = client.lease_screenshot(&lease.id).await?;
+        let target_id = lease.id.clone();
+        (b, target_id, Some(lease.id), Some(lease.device_id))
     };
+    let content_type = sniff_image_content_type(&bytes);
     std::fs::write(out, &bytes).map_err(|e| CliError::internal(format!("write {out}: {e}")))?;
     if open {
         let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
         let _ = tokio::process::Command::new(opener).arg(out).spawn();
     }
     if conn.json {
-        print_json(&json!({ "path": out, "bytes": bytes.len() }))?;
+        print_json(&json!({
+            "path": out,
+            "bytes": bytes.len(),
+            "content_type": content_type,
+            "target": resolved_target,
+            "device_id": device_id,
+            "lease_id": lease_id,
+        }))?;
     } else {
         println!("{out}");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn cmd_logs(conn: &Conn, lease_id: Option<&str>, lines: u32, filter: Option<&str>) -> CliResult<ExitCode> {
+    let client = resolve_client(conn).await?;
+    let lease = resolve_active_lease(&client, lease_id, None).await?;
+    let logs = client.lease_logs(&lease.id, lines, filter).await?;
+    if conn.json {
+        print_json(&json!({
+            "lease_id": lease.id,
+            "device_id": lease.device_id,
+            "lines": lines,
+            "filter": filter,
+            "logs": logs,
+        }))?;
+    } else {
+        print!("{logs}");
+        if !logs.is_empty() && !logs.ends_with('\n') {
+            println!();
+        }
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -1950,6 +2129,124 @@ async fn resolve_active_lease(
     ))
 }
 
+fn is_local_ios_simulator(client: &FarmClient, lease: &LeaseView, dev: Option<&DeviceView>) -> bool {
+    if lease.platform != Platform::Ios || !is_loopback_url(client.base_url()) {
+        return false;
+    }
+    dev.is_some_and(|d| {
+        d.info.driver == Some(DriverKind::IosSimulator)
+            || (d.info.driver.is_none() && d.info.kind == DeviceKind::Virtual && !d.info.id.starts_with("ios-vphone-"))
+    })
+}
+
+fn resolve_local_simctl_target(
+    client: &FarmClient,
+    lease: &LeaseView,
+    dev: Option<&DeviceView>,
+) -> CliResult<(String, Option<String>)> {
+    if !is_loopback_url(client.base_url()) {
+        return Err(CliError {
+            code: "INVALID_REQUEST".into(),
+            message: "`farm simctl` only works against a local macOS simulator daemon".into(),
+            hint: Some("use `farm ad -- <args...>` for remote iOS devices".into()),
+            exit_code: 2,
+        });
+    }
+    if !is_local_ios_simulator(client, lease, dev) {
+        return Err(CliError {
+            code: "INVALID_REQUEST".into(),
+            message: format!(
+                "device `{}` is not a local iOS Simulator (`simctl` cannot target physical iPhones or vphones)",
+                lease.device_id
+            ),
+            hint: Some("use `farm ad -- <args...>` (with `--agent-device`) instead".into()),
+            exit_code: 2,
+        });
+    }
+    let udid = lease
+        .access
+        .as_ref()
+        .and_then(|a| a.device_selector.as_deref())
+        .or_else(|| dev.map(|d| d.info.serial.as_str()))
+        .unwrap_or(&lease.device_id)
+        .to_string();
+    let device_set = dev.and_then(|d| d.info.props.get("simctl_device_set").cloned());
+    Ok((udid, device_set))
+}
+
+async fn resolve_adb_target(
+    client: &FarmClient,
+    lease: &LeaseView,
+    dev: Option<&DeviceView>,
+) -> CliResult<(String, Option<u16>)> {
+    let serial = lease
+        .access
+        .as_ref()
+        .and_then(|a| a.adb.as_deref().or(a.device_selector.as_deref()))
+        .or_else(|| dev.map(|d| d.info.serial.as_str()))
+        .unwrap_or(&lease.device_id)
+        .to_string();
+    if is_bridge_adb_target(&serial) {
+        connect_adb_bridge(&serial).await?;
+        return Ok((serial, None));
+    }
+    let adb_port = if is_loopback_url(client.base_url()) {
+        dev.and_then(|d| d.info.props.get("adb_server_port"))
+            .and_then(|p| p.parse::<u16>().ok())
+    } else {
+        None
+    };
+    Ok((serial, adb_port))
+}
+
+fn ad_state_dir(lease_id: &str) -> CliResult<String> {
+    let dir = std::env::temp_dir().join(format!("farm-ad-{lease_id}"));
+    std::fs::create_dir_all(&dir).map_err(|e| CliError::internal(format!("create {}: {e}", dir.display())))?;
+    Ok(dir.display().to_string())
+}
+
+fn require_agent_device_access(lease: &LeaseView) -> CliResult<(&str, &str)> {
+    let access = lease.access.as_ref().ok_or_else(|| CliError {
+        code: "AGENT_DEVICE_DISABLED".into(),
+        message: format!("lease {} has no active access endpoints", lease.id),
+        hint: Some("create the lease with `--agent-device`".into()),
+        exit_code: 2,
+    })?;
+    let base_url = access
+        .agent_device_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| CliError {
+            code: "AGENT_DEVICE_DISABLED".into(),
+            message: format!("lease {} was not created with `--agent-device` enabled", lease.id),
+            hint: Some("re-lease with `farm lease --agent-device`".into()),
+            exit_code: 2,
+        })?;
+    let auth_token = access
+        .agent_device_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| CliError {
+            code: "AGENT_DEVICE_DISABLED".into(),
+            message: format!("lease {} is missing its agent-device bearer token", lease.id),
+            hint: Some("re-lease with `farm lease --agent-device`".into()),
+            exit_code: 2,
+        })?;
+    Ok((base_url, auth_token))
+}
+
+async fn cmd_ad(conn: &Conn, lease_id: Option<&str>, args: &[String]) -> CliResult<ExitCode> {
+    let client = resolve_client(conn).await?;
+    let lease = resolve_active_lease(&client, lease_id, None).await?;
+    let (base_url, auth_token) = require_agent_device_access(&lease)?;
+    let state_dir = ad_state_dir(&lease.id)?;
+    exec_ad(&lease.id, &state_dir, base_url, auth_token, args)
+        .await
+        .map_err(map_passthrough_anyhow)
+}
+
 async fn cmd_simctl(conn: &Conn, lease_id: Option<&str>, args: &[String]) -> CliResult<ExitCode> {
     let client = resolve_client(conn).await?;
     let lease = resolve_active_lease(&client, lease_id, Some(Platform::Ios)).await?;
@@ -1958,17 +2255,10 @@ async fn cmd_simctl(conn: &Conn, lease_id: Option<&str>, args: &[String]) -> Cli
         .await
         .ok()
         .and_then(|ds| ds.into_iter().find(|d| d.info.id == lease.device_id));
-    let udid = lease
-        .access
-        .as_ref()
-        .and_then(|a| a.device_selector.as_deref())
-        .or_else(|| dev.as_ref().map(|d| d.info.serial.as_str()))
-        .unwrap_or(&lease.device_id);
-    let device_set = dev
-        .as_ref()
-        .and_then(|d| d.info.props.get("simctl_device_set").cloned())
-        .or_else(|| std::env::var("SIMCTL_DEVICE_SET").ok().filter(|s| !s.trim().is_empty()));
-    Ok(exec_simctl(udid, device_set.as_deref(), args).await?)
+    let (udid, device_set) = resolve_local_simctl_target(&client, &lease, dev.as_ref())?;
+    exec_simctl(&udid, device_set.as_deref(), args)
+        .await
+        .map_err(map_passthrough_anyhow)
 }
 
 async fn cmd_adb(conn: &Conn, lease_id: Option<&str>, args: &[String]) -> CliResult<ExitCode> {
@@ -1979,22 +2269,293 @@ async fn cmd_adb(conn: &Conn, lease_id: Option<&str>, args: &[String]) -> CliRes
         .await
         .ok()
         .and_then(|ds| ds.into_iter().find(|d| d.info.id == lease.device_id));
-    let serial = lease
-        .access
-        .as_ref()
-        .and_then(|a| a.adb.as_deref().or(a.device_selector.as_deref()))
-        .or_else(|| dev.as_ref().map(|d| d.info.serial.as_str()))
-        .unwrap_or(&lease.device_id);
-    let adb_port = dev
-        .as_ref()
-        .and_then(|d| d.info.props.get("adb_server_port"))
-        .and_then(|p| p.parse::<u16>().ok())
-        .or_else(|| {
-            std::env::var("ANDROID_ADB_SERVER_PORT")
-                .ok()
-                .and_then(|p| p.parse::<u16>().ok())
-        });
-    Ok(exec_adb(serial, adb_port, args).await?)
+    let (serial, adb_port) = resolve_adb_target(&client, &lease, dev.as_ref()).await?;
+    exec_adb(&serial, adb_port, args).await.map_err(map_passthrough_anyhow)
+}
+
+async fn cmd_install(conn: &Conn, lease_id: Option<&str>, path: &Path) -> CliResult<ExitCode> {
+    if !path.exists() {
+        return Err(CliError::invalid(format!(
+            "app path `{}` does not exist",
+            path.display()
+        )));
+    }
+    let path_str = path.display().to_string();
+    let client = resolve_client(conn).await?;
+    let lease = resolve_active_lease(&client, lease_id, None).await?;
+    let dev = client
+        .devices()
+        .await
+        .ok()
+        .and_then(|ds| ds.into_iter().find(|d| d.info.id == lease.device_id));
+
+    match lease.platform {
+        Platform::Android => {
+            let (serial, adb_port) = resolve_adb_target(&client, &lease, dev.as_ref()).await?;
+            let out = run_adb_captured(
+                &RealRunner,
+                &serial,
+                adb_port,
+                &["install".into(), "-r".into(), path_str.clone()],
+            )
+            .await
+            .map_err(map_passthrough_anyhow)?;
+            if !out.success() {
+                let msg = out.stderr_str().trim().to_string();
+                let fallback = out.stdout_str().trim().to_string();
+                return Err(CliError::internal(format!(
+                    "adb install failed ({}): {}",
+                    out.status,
+                    if msg.is_empty() { fallback } else { msg }
+                )));
+            }
+            if conn.json {
+                print_json(&json!({
+                    "ok": true,
+                    "lease_id": lease.id,
+                    "device_id": lease.device_id,
+                    "platform": lease.platform,
+                    "method": "adb",
+                    "path": path_str,
+                    "stdout": out.stdout_str().trim(),
+                }))?;
+            } else {
+                println!("installed {path_str} on {} via adb", lease.device_id);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Platform::Ios if is_local_ios_simulator(&client, &lease, dev.as_ref()) => {
+            let (udid, device_set) = resolve_local_simctl_target(&client, &lease, dev.as_ref())?;
+            let out = run_simctl_captured(
+                &RealRunner,
+                &udid,
+                device_set.as_deref(),
+                &["install".into(), path_str.clone()],
+            )
+            .await
+            .map_err(map_passthrough_anyhow)?;
+            if !out.success() {
+                return Err(CliError::internal(format!(
+                    "simctl install failed ({}): {}",
+                    out.status,
+                    out.stderr_str().trim()
+                )));
+            }
+            if conn.json {
+                print_json(&json!({
+                    "ok": true,
+                    "lease_id": lease.id,
+                    "device_id": lease.device_id,
+                    "platform": lease.platform,
+                    "method": "simctl",
+                    "path": path_str,
+                }))?;
+            } else {
+                println!("installed {path_str} on {} via simctl", lease.device_id);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Platform::Ios => {
+            let (base_url, auth_token) = require_agent_device_access(&lease)?;
+            let state_dir = ad_state_dir(&lease.id)?;
+            let ad_args = build_ad_args(&lease.id, &state_dir, &["install".into(), path_str.clone()])?;
+            let spec = CommandSpec::new("agent-device")
+                .args(ad_args)
+                .env("AGENT_DEVICE_DAEMON_BASE_URL", base_url)
+                .env("AGENT_DEVICE_DAEMON_AUTH_TOKEN", auth_token)
+                .timeout(Duration::from_secs(300));
+            match RealRunner.run(spec).await {
+                Ok(out) if out.success() => {
+                    if conn.json {
+                        print_json(&json!({
+                            "ok": true,
+                            "lease_id": lease.id,
+                            "device_id": lease.device_id,
+                            "platform": lease.platform,
+                            "method": "agent-device",
+                            "path": path_str,
+                            "stdout": out.stdout_str().trim(),
+                        }))?;
+                    } else {
+                        println!("installed {path_str} on {} via agent-device", lease.device_id);
+                    }
+                    Ok(ExitCode::SUCCESS)
+                }
+                Ok(out) => {
+                    let err_txt = out.stderr_str().trim().to_string();
+                    let stdout_txt = out.stdout_str().trim().to_string();
+                    Err(CliError::internal(format!(
+                        "agent-device install failed ({}): {}",
+                        out.status,
+                        if err_txt.is_empty() { stdout_txt } else { err_txt }
+                    )))
+                }
+                Err(_) => {
+                    // Fallback to direct HTTP JSON-RPC when `agent-device` CLI is not installed locally.
+                    let access = lease
+                        .access
+                        .as_ref()
+                        .ok_or_else(|| CliError::invalid("missing lease access"))?;
+                    let rpc_res = client
+                        .agent_device_rpc(
+                            access,
+                            "agent_device.command",
+                            json!({
+                                "command": "install",
+                                "positionals": [path_str],
+                                "flags": {},
+                            }),
+                        )
+                        .await
+                        .map_err(|mut e| {
+                            if e.hint.is_none() {
+                                e.hint = Some(
+                                    "install `agent-device` locally to upload local .ipa/.app files to remote iOS hosts"
+                                        .into(),
+                                );
+                            }
+                            CliError::from(e)
+                        })?;
+                    if conn.json {
+                        print_json(&json!({
+                            "ok": true,
+                            "lease_id": lease.id,
+                            "device_id": lease.device_id,
+                            "platform": lease.platform,
+                            "method": "agent-device-rpc",
+                            "path": path_str,
+                            "result": rpc_res,
+                        }))?;
+                    } else {
+                        println!("installed {path_str} on {} via agent-device RPC", lease.device_id);
+                    }
+                    Ok(ExitCode::SUCCESS)
+                }
+            }
+        }
+    }
+}
+
+async fn cmd_open(conn: &Conn, lease_id: Option<&str>, url: &str) -> CliResult<ExitCode> {
+    let clean_url = url.trim();
+    if clean_url.is_empty() || clean_url.chars().any(char::is_control) {
+        return Err(CliError::invalid(
+            "URL must be non-empty and contain no control characters",
+        ));
+    }
+    let client = resolve_client(conn).await?;
+    let lease = resolve_active_lease(&client, lease_id, None).await?;
+    let dev = client
+        .devices()
+        .await
+        .ok()
+        .and_then(|ds| ds.into_iter().find(|d| d.info.id == lease.device_id));
+
+    match lease.platform {
+        Platform::Android => {
+            let (serial, adb_port) = resolve_adb_target(&client, &lease, dev.as_ref()).await?;
+            let out = run_adb_captured(
+                &RealRunner,
+                &serial,
+                adb_port,
+                &[
+                    "shell".into(),
+                    "am".into(),
+                    "start".into(),
+                    "-a".into(),
+                    "android.intent.action.VIEW".into(),
+                    "-d".into(),
+                    clean_url.to_string(),
+                ],
+            )
+            .await
+            .map_err(map_passthrough_anyhow)?;
+            if !out.success() {
+                return Err(CliError::internal(format!(
+                    "adb open URL failed ({}): {}",
+                    out.status,
+                    out.stderr_str().trim()
+                )));
+            }
+            if conn.json {
+                print_json(&json!({
+                    "ok": true,
+                    "lease_id": lease.id,
+                    "device_id": lease.device_id,
+                    "platform": lease.platform,
+                    "method": "adb",
+                    "url": clean_url,
+                    "stdout": out.stdout_str().trim(),
+                }))?;
+            } else {
+                println!("opened {clean_url} on {} via adb", lease.device_id);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Platform::Ios if is_local_ios_simulator(&client, &lease, dev.as_ref()) => {
+            let (udid, device_set) = resolve_local_simctl_target(&client, &lease, dev.as_ref())?;
+            let out = run_simctl_captured(
+                &RealRunner,
+                &udid,
+                device_set.as_deref(),
+                &["openurl".into(), clean_url.to_string()],
+            )
+            .await
+            .map_err(map_passthrough_anyhow)?;
+            if !out.success() {
+                return Err(CliError::internal(format!(
+                    "simctl openurl failed ({}): {}",
+                    out.status,
+                    out.stderr_str().trim()
+                )));
+            }
+            if conn.json {
+                print_json(&json!({
+                    "ok": true,
+                    "lease_id": lease.id,
+                    "device_id": lease.device_id,
+                    "platform": lease.platform,
+                    "method": "simctl",
+                    "url": clean_url,
+                }))?;
+            } else {
+                println!("opened {clean_url} on {} via simctl", lease.device_id);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Platform::Ios => {
+            let _ = require_agent_device_access(&lease)?;
+            let access = lease
+                .access
+                .as_ref()
+                .ok_or_else(|| CliError::invalid("missing lease access"))?;
+            let rpc_res = client
+                .agent_device_rpc(
+                    access,
+                    "agent_device.command",
+                    json!({
+                        "command": "open",
+                        "positionals": [clean_url],
+                        "flags": {},
+                    }),
+                )
+                .await?;
+            if conn.json {
+                print_json(&json!({
+                    "ok": true,
+                    "lease_id": lease.id,
+                    "device_id": lease.device_id,
+                    "platform": lease.platform,
+                    "method": "agent-device-rpc",
+                    "url": clean_url,
+                    "result": rpc_res,
+                }))?;
+            } else {
+                println!("opened {clean_url} on {} via agent-device RPC", lease.device_id);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+    }
 }
 
 async fn cmd_daemon(action: DaemonCmd, want_json: bool) -> CliResult<ExitCode> {
@@ -2151,11 +2712,25 @@ async fn cmd_baseline(conn: &Conn, action: BaselineCmd) -> CliResult<ExitCode> {
     }
 }
 
-async fn cmd_doctor(fix: bool, purge_orphans: bool, want_json: bool) -> CliResult<ExitCode> {
+async fn cmd_doctor(conn: &Conn, fix: bool, purge_orphans: bool) -> CliResult<ExitCode> {
     let runner = RealRunner;
     let paths = local::paths();
-    let report = run_doctor(&runner, &paths, fix, purge_orphans).await?;
-    if want_json {
+    let hub_client = resolve_target(
+        conn.hub.as_deref(),
+        conn.profile.as_deref(),
+        conn.token.as_deref(),
+        conn.local,
+    )
+    .ok()
+    .and_then(|resolved| {
+        if resolved.use_local && !local::is_running(&paths) {
+            return None;
+        }
+        let url = resolved.url?;
+        FarmClient::new(url, resolved.token).ok()
+    });
+    let report = run_doctor_with_hub(&runner, &paths, hub_client.as_ref(), fix, purge_orphans).await?;
+    if conn.json {
         print_json(&report)?;
     } else {
         for c in &report.checks {
@@ -3586,5 +4161,180 @@ mod tests {
         };
         assert_eq!(lease, None);
         assert_eq!(args, vec!["-P", "5037", "shell", "id"]);
+    }
+
+    #[test]
+    fn new_agent_cli_subcommands_and_flags_parse_cleanly() {
+        let Cmd::Ad { lease, args } = parse_args(&["farm", "ad", "--lease", "l-1", "--", "snapshot", "--json"]) else {
+            panic!("expected Cmd::Ad");
+        };
+        assert_eq!(lease.as_deref(), Some("l-1"));
+        assert_eq!(args, vec!["snapshot", "--json"]);
+
+        let Cmd::Logs { lease, lines, filter } =
+            parse_args(&["farm", "logs", "--lease", "l-2", "-n", "50", "--filter", "crash"])
+        else {
+            panic!("expected Cmd::Logs");
+        };
+        assert_eq!(lease.as_deref(), Some("l-2"));
+        assert_eq!(lines, 50);
+        assert_eq!(filter.as_deref(), Some("crash"));
+
+        let Cmd::Install { lease, path } = parse_args(&["farm", "install", "/tmp/app.apk"]) else {
+            panic!("expected Cmd::Install");
+        };
+        assert_eq!(lease, None);
+        assert_eq!(path, PathBuf::from("/tmp/app.apk"));
+
+        let Cmd::Open { lease, url } = parse_args(&["farm", "open", "--lease", "l-3", "https://example.com"]) else {
+            panic!("expected Cmd::Open");
+        };
+        assert_eq!(lease.as_deref(), Some("l-3"));
+        assert_eq!(url, "https://example.com");
+
+        assert!(matches!(
+            parse_args(&["farm", "screenshot", "-o", "s.png"]),
+            Cmd::Screenshot { target: None, ref out, .. } if out == "s.png"
+        ));
+        assert!(matches!(parse_args(&["farm", "env"]), Cmd::Env { id: None }));
+        assert!(matches!(
+            parse_args(&["farm", "setup", "--target", "antigravity", "--install-mcp", "--dry-run"]),
+            Cmd::Setup { ref target, dry_run: true, install_mcp: true } if target == &[SetupTarget::Antigravity]
+        ));
+        let Cmd::Lease(l_args) = parse_args(&["farm", "lease", "-p", "android", "--exclude", "dev-1,dev-2"]) else {
+            panic!("expected Cmd::Lease");
+        };
+        assert_eq!(l_args.sel.exclude, vec!["dev-1", "dev-2"]);
+        let Cmd::Run(r_args) = parse_args(&["farm", "run", "-p", "ios", "--exclude", "dev-9", "--", "echo", "ok"])
+        else {
+            panic!("expected Cmd::Run");
+        };
+        assert_eq!(r_args.sel.exclude, vec!["dev-9"]);
+    }
+
+    #[test]
+    fn lease_env_map_exports_farm_hub_and_never_leaks_remote_host_props() {
+        use crate::proto::{Access, DeviceCapabilities, DeviceInfo, DeviceState};
+
+        let mut android_props = BTreeMap::new();
+        android_props.insert("adb_server_port".into(), "5038".into());
+        let android_dev = DeviceView {
+            info: DeviceInfo {
+                id: "android-emu-1".into(),
+                platform: Platform::Android,
+                kind: DeviceKind::Virtual,
+                driver: Some(DriverKind::AndroidEmulator),
+                serial: "emulator-5586".into(),
+                model: "Pixel 9".into(),
+                name: "Pixel_9".into(),
+                os_version: "15".into(),
+                class: Some("phone".into()),
+                state: DeviceState::Ready,
+                detail: None,
+                tags: Vec::new(),
+                capabilities: DeviceCapabilities::default(),
+                props: android_props,
+            },
+            agent: "agent-1".into(),
+            online: true,
+            disabled: false,
+            adb_port: Some(15001),
+            leased_by: None,
+            lease_id: None,
+            lease_expires_at: None,
+            lease_created_at: None,
+            lease_purpose: None,
+            agent_device_version: None,
+        };
+        let remote_lease = LeaseView {
+            id: "l-rem".into(),
+            device_id: "android-emu-1".into(),
+            platform: Platform::Android,
+            device_name: "Pixel_9".into(),
+            principal: "alice".into(),
+            purpose: None,
+            run_id: None,
+            label: None,
+            created_at: 1,
+            expires_at: 61,
+            ended_at: None,
+            end_reason: None,
+            sticky_hit: false,
+            access: Some(Access {
+                adb: Some("farm.example.com:15001".into()),
+                device_selector: Some("farm.example.com:15001".into()),
+                ..Access::default()
+            }),
+        };
+        let remote_env = lease_env_map(&remote_lease, Some(&android_dev), Some("https://farm.example.com/"));
+        assert_eq!(
+            remote_env.get("FARM_HUB").map(String::as_str),
+            Some("https://farm.example.com")
+        );
+        assert_eq!(
+            remote_env.get("ANDROID_SERIAL").map(String::as_str),
+            Some("farm.example.com:15001")
+        );
+        assert!(!remote_env.contains_key("ANDROID_ADB_SERVER_PORT"));
+
+        // Local loopback non-bridge Android emulator DOES export ANDROID_ADB_SERVER_PORT.
+        let local_emu_lease = LeaseView {
+            access: Some(Access {
+                adb: None,
+                device_selector: Some("emulator-5586".into()),
+                ..Access::default()
+            }),
+            ..remote_lease
+        };
+        let local_env = lease_env_map(&local_emu_lease, Some(&android_dev), Some("http://127.0.0.1:8780"));
+        assert_eq!(
+            local_env.get("FARM_HUB").map(String::as_str),
+            Some("http://127.0.0.1:8780")
+        );
+        assert_eq!(
+            local_env.get("ANDROID_ADB_SERVER_PORT").map(String::as_str),
+            Some("5038")
+        );
+
+        // Remote iOS Simulator NEVER leaks remote SIMCTL_DEVICE_SET; local loopback DOES.
+        let mut sim_props = BTreeMap::new();
+        sim_props.insert("simctl_device_set".into(), "/Users/host/Library/set".into());
+        let sim_dev = DeviceView {
+            info: DeviceInfo {
+                id: "ios-sim-1".into(),
+                platform: Platform::Ios,
+                kind: DeviceKind::Virtual,
+                driver: Some(DriverKind::IosSimulator),
+                serial: "11111111-1111-4111-8111-111111111111".into(),
+                model: "iPhone 16".into(),
+                name: "iPhone 16".into(),
+                os_version: "18.5".into(),
+                class: Some("phone".into()),
+                state: DeviceState::Ready,
+                detail: None,
+                tags: Vec::new(),
+                capabilities: DeviceCapabilities::default(),
+                props: sim_props,
+            },
+            ..android_dev
+        };
+        let sim_lease = LeaseView {
+            id: "l-ios".into(),
+            device_id: "ios-sim-1".into(),
+            platform: Platform::Ios,
+            device_name: "iPhone 16".into(),
+            access: Some(Access {
+                device_selector: Some("11111111-1111-4111-8111-111111111111".into()),
+                ..Access::default()
+            }),
+            ..local_emu_lease
+        };
+        let remote_sim_env = lease_env_map(&sim_lease, Some(&sim_dev), Some("https://farm.example.com"));
+        assert!(!remote_sim_env.contains_key("SIMCTL_DEVICE_SET"));
+        let local_sim_env = lease_env_map(&sim_lease, Some(&sim_dev), Some("http://127.0.0.1:8780"));
+        assert_eq!(
+            local_sim_env.get("SIMCTL_DEVICE_SET").map(String::as_str),
+            Some("/Users/host/Library/set")
+        );
     }
 }

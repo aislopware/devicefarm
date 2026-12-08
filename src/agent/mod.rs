@@ -25,6 +25,7 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::{Mutex, Notify, mpsc};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
 
 use crate::proto::{
     AgentMsg, CatalogTemplate, DeviceCapabilities, DeviceInfo, DeviceKind, DriverKind, HubMsg, LeaseOptions, Platform,
@@ -524,6 +525,40 @@ impl Agent {
         self.capture_screenshot(d).await
     }
 
+    async fn capture_logs(&self, d: &DeviceInfo, lines: u32, filter: Option<&str>) -> Result<String> {
+        let limit = lines.clamp(1, 10_000);
+        match effective_driver(d) {
+            DriverKind::AndroidUsb => {
+                if let Some(a) = &self.android {
+                    a.logs(d, limit, filter).await
+                } else {
+                    let cmd = format!("logcat -d -t {limit}");
+                    let bytes = tokio::time::timeout(Duration::from_secs(20), crate::adb::exec_out(&d.serial, &cmd))
+                        .await
+                        .map_err(|_| anyhow!("adb logcat timed out"))??;
+                    Ok(stream::filter_and_cap_logs(
+                        &String::from_utf8_lossy(&bytes),
+                        limit,
+                        filter,
+                        stream::MAX_LOGS_BYTES,
+                    ))
+                }
+            }
+            DriverKind::AndroidEmulator => match &self.android_emu {
+                Some(e) => e.logs(d, limit, filter).await,
+                None => Err(anyhow!("android emulator driver is not enabled on this agent")),
+            },
+            DriverKind::IosSimulator => match &self.ios_sim {
+                Some(s) => s.logs(d, limit, filter).await,
+                None => Err(anyhow!("iOS simulator driver is not enabled on this agent")),
+            },
+            DriverKind::IosPhysical | DriverKind::Vphone => match &self.ios {
+                Some(i) => i.logs(d, limit, filter).await,
+                None => Err(anyhow!("iOS is not enabled on this agent")),
+            },
+        }
+    }
+
     async fn handle(self: Arc<Self>, m: HubMsg) -> Result<()> {
         match m {
             HubMsg::LeaseStart {
@@ -672,6 +707,31 @@ impl Agent {
                     (bin, None)
                 };
                 Box::pin(stream::serve_input(ws, &d, &adb_bin, adb_port, self.runner.clone())).await?;
+            }
+            StreamKind::Logs { lines, filter, .. } => {
+                let (mut sink, _) = ws.split();
+                match self.capture_logs(&d, lines, filter.as_deref()).await {
+                    Ok(text) => {
+                        for chunk in text.as_bytes().chunks(64 * 1024) {
+                            sink.send(Message::Binary(chunk.to_vec().into())).await?;
+                        }
+                        sink.send(Message::Close(None)).await?;
+                    }
+                    Err(e) => {
+                        let msg = format!("{e:#}");
+                        let mut end = msg.len().min(120);
+                        while end > 0 && !msg.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        let _ = sink
+                            .send(Message::Close(Some(CloseFrame {
+                                code: CloseCode::Error,
+                                reason: msg[..end].to_string().into(),
+                            })))
+                            .await;
+                        return Err(e);
+                    }
+                }
             }
         }
         Ok(())

@@ -289,6 +289,14 @@ fn refusal_reason(
     {
         return Some("different device".into());
     }
+    if !req.exclude_devices.is_empty()
+        && req
+            .exclude_devices
+            .iter()
+            .any(|ex| ex == &d.info.id || ex == &d.info.serial || ex == &d.info.name)
+    {
+        return Some("excluded by request".into());
+    }
     if let Some(m) = req.model.as_deref() {
         let m_low = m.to_lowercase();
         if !d.info.model.to_lowercase().contains(&m_low) && !d.info.name.to_lowercase().contains(&m_low) {

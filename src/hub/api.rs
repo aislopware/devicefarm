@@ -21,8 +21,8 @@ use tokio::sync::broadcast::error::RecvError;
 use super::alloc::AllocError;
 use super::identity::{AuthError, Principal};
 use super::streams::{
-    MAX_RPC_BYTES, bridge_input_ws, capture_device_screenshot, forward_to_lease_proxy, image_response,
-    screenshot_via_agent_device, serve_avcc_stream, serve_mjpeg_stream,
+    MAX_RPC_BYTES, bridge_input_ws, capture_device_screenshot, capture_lease_logs, forward_to_lease_proxy,
+    image_response, screenshot_via_agent_device, serve_avcc_stream, serve_mjpeg_stream, validate_rpc_protocol_header,
 };
 use super::{HandoverToken, Hub, IdempotencyEntry, LeaseRow, ViaProxy};
 use crate::proto::{
@@ -150,6 +150,7 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/v1/leases/{id}/renew", post(renew))
         .route("/v1/leases/{id}/handover", post(handover))
         .route("/v1/leases/{id}/screenshot", get(lease_screenshot))
+        .route("/v1/leases/{id}/logs", get(lease_logs))
         .route("/v1/leases/{id}/stream", get(lease_stream))
         .route("/v1/leases/{id}/stream.mjpeg", get(lease_mjpeg))
         .route("/v1/leases/{id}/input", get(lease_input))
@@ -415,7 +416,7 @@ fn add_to_catalog_platform(
         model_runtimes: BTreeMap::new(),
         model_classes: BTreeMap::new(),
         model_workers: BTreeMap::new(),
-        virtual_devices: true,
+        virtual_devices: None,
     });
     let runtimes = entry.model_runtimes.entry(model.to_string()).or_default();
     if !os_version.is_empty() && !runtimes.iter().any(|r| r == os_version) {
@@ -1118,6 +1119,39 @@ async fn lease_screenshot(
     }
 }
 
+#[derive(Deserialize)]
+struct LeaseLogsQuery {
+    lines: Option<u32>,
+    filter: Option<String>,
+    token: Option<String>,
+}
+
+async fn lease_logs(
+    State(hub): S,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<LeaseLogsQuery>,
+) -> R<Response> {
+    let lease = authorize_lease_access(&hub, peer, &h, q.token.as_deref(), &id).await?;
+    let lines = q.lines.unwrap_or(200).clamp(1, 10_000);
+    let filter = q
+        .filter
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let text = capture_lease_logs(&hub, &lease, lines, filter).await?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        text,
+    )
+        .into_response())
+}
+
 async fn lease_stream(
     State(hub): S,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -1189,6 +1223,15 @@ async fn proxy_agent_device(
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "LEASE_NOT_FOUND", "no such lease"))?;
     if l.ended_at.is_some() {
         return Err(err(StatusCode::GONE, "LEASE_ENDED", "lease has ended"));
+    }
+    if req.method() == Method::GET && rest == "health" {
+        return Ok(Json(json!({
+            "ok": true,
+            "service": "agent-device-proxy",
+            "rpcProtocolVersion": 3,
+            "capabilities": ["checked-rpc"],
+        }))
+        .into_response());
     }
     let sent_raw = ad_token(req.headers());
     let sent_hash = sent_raw.map(sha256_hex);
@@ -1266,17 +1309,26 @@ async fn unified_agent_device_inner(
     rest: String,
     req: Request<Body>,
 ) -> R<Response> {
+    let public_base = base_url_of(&hub, req.headers(), via_proxy);
+    let is_direct_transfer = rest.starts_with("upload/direct/") || rest.starts_with("artifacts/");
+    if is_direct_transfer
+        && let Some(tok) = ad_token(req.headers())
+        && let Some(lease) =
+            lease_for_agent_device_token(&hub, tok, unified_hinted_lease_id(req.uri(), req.headers())).await
+    {
+        return forward_to_lease_proxy(&hub, &lease, &rest, req, public_base.as_deref(), "/v1/agent-device").await;
+    }
+
     let p = hub
         .principal(peer.ip(), ad_token(req.headers()))
         .await
         .map_err(map_auth_err)?;
     reject_handover(&p)?;
-    let public_base = base_url_of(&hub, req.headers(), via_proxy);
 
     if req.method() == Method::GET && (rest.is_empty() || rest == "health") {
         return Ok(Json(json!({
             "ok": true,
-            "service": "farm",
+            "service": "agent-device-proxy",
             "version": env!("CARGO_PKG_VERSION"),
             "rpcProtocolVersion": 3,
             "capabilities": ["checked-rpc"],
@@ -1314,6 +1366,17 @@ fn jsonrpc_err(id: &Value, code: i64, message: impl Into<String>) -> Response {
     .into_response()
 }
 
+fn unified_lease_object(view: &LeaseView) -> Value {
+    json!({
+        "leaseId": view.id,
+        "deviceId": view.device_id,
+        "deviceKey": view.device_id,
+        "platform": view.platform,
+        "deviceName": view.device_name,
+        "expiresAt": view.expires_at,
+    })
+}
+
 async fn handle_unified_rpc(
     hub: &Arc<Hub>,
     p: &Principal,
@@ -1322,6 +1385,9 @@ async fn handle_unified_rpc(
     public_base: Option<&str>,
 ) -> R<Response> {
     let (parts, body) = req.into_parts();
+    if rest == "rpc/checked" {
+        validate_rpc_protocol_header(&parts.headers)?;
+    }
     let raw = axum::body::to_bytes(body, MAX_RPC_BYTES)
         .await
         .map_err(|e| err(StatusCode::PAYLOAD_TOO_LARGE, "BODY_TOO_LARGE", e.to_string()))?;
@@ -1346,11 +1412,18 @@ async fn handle_unified_rpc(
                             .insert(format!("{}:{session}", p.name), lease.id.clone());
                     }
                     let view = hub.lease_view(&lease, public_base).await;
+                    let lease_obj = unified_lease_object(&view);
                     Ok(jsonrpc_ok(
                         &rpc_id,
                         &json!({
+                            "ok": true,
+                            "data": {
+                                "lease": lease_obj,
+                                "reused": false,
+                            },
                             "leaseId": view.id,
                             "deviceId": view.device_id,
+                            "deviceKey": view.device_id,
                             "platform": view.platform,
                             "deviceName": view.device_name,
                             "expiresAt": view.expires_at,
@@ -1367,14 +1440,25 @@ async fn handle_unified_rpc(
             };
             let mins = params.get("minutes").and_then(Value::as_u64).map(|m| m as u32);
             match renew_lease_inner(hub, p, &lease, mins).await {
-                Ok(updated) => Ok(jsonrpc_ok(
-                    &rpc_id,
-                    &json!({
-                        "ok": true,
-                        "leaseId": updated.id,
-                        "expiresAt": updated.expires_at,
-                    }),
-                )),
+                Ok(updated) => {
+                    let view = hub.lease_view(&updated, public_base).await;
+                    let lease_obj = unified_lease_object(&view);
+                    Ok(jsonrpc_ok(
+                        &rpc_id,
+                        &json!({
+                            "ok": true,
+                            "data": {
+                                "lease": lease_obj,
+                                "reused": true,
+                            },
+                            "leaseId": view.id,
+                            "deviceId": view.device_id,
+                            "deviceKey": view.device_id,
+                            "platform": view.platform,
+                            "expiresAt": view.expires_at,
+                        }),
+                    ))
+                }
                 Err(api_err) => Ok(jsonrpc_err(&rpc_id, -32000, api_err.msg)),
             }
         }
@@ -1391,8 +1475,22 @@ async fn handle_unified_rpc(
             } else {
                 "revoked"
             };
+            let view = hub.lease_view(&lease, public_base).await;
+            let lease_obj = unified_lease_object(&view);
             match hub.end_lease(&lease, reason, Some(p), stop).await {
-                Ok(()) => Ok(jsonrpc_ok(&rpc_id, &json!({ "ok": true, "leaseId": lease.id }))),
+                Ok(()) => Ok(jsonrpc_ok(
+                    &rpc_id,
+                    &json!({
+                        "ok": true,
+                        "data": {
+                            "lease": lease_obj,
+                            "reused": false,
+                            "released": true,
+                        },
+                        "leaseId": lease.id,
+                        "deviceId": lease.device_id,
+                    }),
+                )),
                 Err(e) => Ok(jsonrpc_err(&rpc_id, -32000, e.to_string())),
             }
         }
@@ -1472,24 +1570,55 @@ async fn resolve_unified_rpc_lease(hub: &Hub, p: &Principal, params: &Value) -> 
     single_active_ad_lease(hub, p).await
 }
 
+fn unified_hinted_lease_id<'a>(uri: &'a axum::http::Uri, headers: &'a HeaderMap) -> Option<&'a str> {
+    let query_lid = uri.query().and_then(|q| {
+        q.split('&').find_map(|pair| {
+            let (k, v) = pair.split_once('=')?;
+            let clean = v.trim();
+            (matches!(k, "leaseId" | "lease_id") && !clean.is_empty()).then_some(clean)
+        })
+    });
+    let header_lid = headers
+        .get("x-agent-device-lease-id")
+        .or_else(|| headers.get("x-farm-lease-id"))
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    query_lid.or(header_lid)
+}
+
+async fn lease_for_agent_device_token(hub: &Hub, sent_token: &str, hinted_lease_id: Option<&str>) -> Option<LeaseRow> {
+    let sent_hash = sha256_hex(sent_token);
+    if let Some(lid) = hinted_lease_id {
+        let l = hub.lease(lid).await?;
+        if l.ended_at.is_none()
+            && l.agent_device_token
+                .as_deref()
+                .is_some_and(|want| sha256_hex(want) == sent_hash)
+        {
+            return Some(l);
+        }
+        return None;
+    }
+    let rows: Vec<LeaseRow> =
+        sqlx::query_as("SELECT * FROM leases WHERE ended_at IS NULL AND agent_device_token IS NOT NULL")
+            .fetch_all(&hub.db)
+            .await
+            .ok()?;
+    rows.into_iter().find(|l| {
+        l.agent_device_token
+            .as_deref()
+            .is_some_and(|want| sha256_hex(want) == sent_hash)
+    })
+}
+
 async fn resolve_unified_http_lease(
     hub: &Hub,
     p: &Principal,
     uri: &axum::http::Uri,
     headers: &HeaderMap,
 ) -> R<LeaseRow> {
-    let query_lid = uri.query().and_then(|q| {
-        q.split('&').find_map(|pair| {
-            let (k, v) = pair.split_once('=')?;
-            matches!(k, "leaseId" | "lease_id").then_some(v)
-        })
-    });
-    let header_lid = headers
-        .get("x-farm-lease-id")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    if let Some(lid) = query_lid.or(header_lid) {
+    if let Some(lid) = unified_hinted_lease_id(uri, headers) {
         let l = hub
             .lease(lid)
             .await
@@ -1524,7 +1653,7 @@ async fn resolve_unified_http_lease(
         err(
             StatusCode::BAD_REQUEST,
             "LEASE_AMBIGUOUS",
-            "specify leaseId query param or x-farm-lease-id header",
+            "specify leaseId query param or x-agent-device-lease-id / x-farm-lease-id header",
         )
     })
 }
@@ -1590,6 +1719,13 @@ fn lease_request_from_rpc_params(params: &Value) -> LeaseRequest {
         label: str_opt("label", "label"),
         lease_id: str_opt("leaseId", "lease_id"),
         requester: str_opt("requester", "requester"),
+        exclude_devices: {
+            let mut ex = vec_str("excludeDevices");
+            if ex.is_empty() {
+                ex = vec_str("exclude_devices");
+            }
+            ex
+        },
     }
 }
 
@@ -2126,6 +2262,767 @@ mod tests {
         assert!(actions.iter().any(|(a,)| a == "agent.drain"));
         assert!(actions.iter().any(|(a,)| a == "agent.undrain"));
 
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn exclude_devices_catalog_pin_health_and_unified_lease_envelope() {
+        let admin_tok = "adm-tok-2";
+        let user_tok = "usr-tok-2";
+        let hub = Hub::open(test_hub_config(admin_tok, user_tok, "ag-tok-2"))
+            .await
+            .unwrap();
+        let mut rx_a = register_fake_agent_and_device(&hub, "agent-a", "android-a1").await;
+        let mut rx_b = register_fake_agent_and_device(&hub, "agent-b", "android-b1").await;
+
+        // Add an isolated iOS Simulator and a vphone (without UDID) on agent-a.
+        let mut sim_props = BTreeMap::new();
+        sim_props.insert("udid".into(), "11111111-1111-4111-8111-111111111111".into());
+        sim_props.insert("simctl_device_set".into(), "/var/lib/farm/ios/devices".into());
+        let sim_dev = DeviceInfo {
+            id: "ios-sim-11111111-1111-4111-8111-111111111111".into(),
+            platform: Platform::Ios,
+            kind: DeviceKind::Virtual,
+            driver: Some(crate::proto::DriverKind::IosSimulator),
+            serial: "11111111-1111-4111-8111-111111111111".into(),
+            model: "iPhone 16".into(),
+            name: "iPhone 16".into(),
+            os_version: "18.5".into(),
+            class: Some("phone".into()),
+            state: DeviceState::Ready,
+            detail: None,
+            tags: vec!["simulator".into()],
+            capabilities: DeviceCapabilities {
+                agent_device: true,
+                screenshot: true,
+                ..DeviceCapabilities::default()
+            },
+            props: sim_props,
+        };
+        let vphone_dev = DeviceInfo {
+            id: "ios-vphone-vm-01".into(),
+            platform: Platform::Ios,
+            kind: DeviceKind::Virtual,
+            driver: Some(crate::proto::DriverKind::Vphone),
+            serial: "vm-01".into(),
+            model: "vphone".into(),
+            name: "vm-01".into(),
+            os_version: "18.5".into(),
+            class: Some("phone".into()),
+            state: DeviceState::Ready,
+            detail: None,
+            tags: vec!["vphone".into()],
+            capabilities: DeviceCapabilities {
+                agent_device: true,
+                screenshot: true,
+                ..DeviceCapabilities::default()
+            },
+            props: BTreeMap::new(),
+        };
+        for dev in [&sim_dev, &vphone_dev] {
+            let now_ts = hub.now();
+            sqlx::query(
+                "INSERT INTO devices (id, platform, kind, serial, model, name, os_version, agent_id, first_seen, last_seen)
+                 VALUES (?,?,?,?,?,?,?,?,?,?)",
+            )
+            .bind(&dev.id)
+            .bind(dev.platform.as_str())
+            .bind(dev.kind.as_str())
+            .bind(&dev.serial)
+            .bind(&dev.model)
+            .bind(&dev.name)
+            .bind(&dev.os_version)
+            .bind("agent-a")
+            .bind(now_ts)
+            .bind(now_ts)
+            .execute(&hub.db)
+            .await
+            .unwrap();
+            hub.devices.write().await.insert(
+                dev.id.clone(),
+                DevEntry {
+                    info: dev.clone(),
+                    agent: "agent-a".into(),
+                    online: true,
+                    disabled: false,
+                    adb_port: None,
+                },
+            );
+        }
+
+        // Auto-answer LeaseStart from both fake agents.
+        let h_a = hub.clone();
+        let t_a = tokio::spawn(async move {
+            while let Some(msg) = rx_a.recv().await {
+                if let HubMsg::LeaseStart { lease_id, .. } = msg
+                    && let Some(tx) = h_a.pending_ready.lock().await.remove(&lease_id)
+                {
+                    let _ = tx.send(AgentMsg::LeaseReady {
+                        lease_id: lease_id.clone(),
+                        ok: true,
+                        error: None,
+                        agent_device_token: Some(format!("ad-tok-{lease_id}")),
+                    });
+                }
+            }
+        });
+        let h_b = hub.clone();
+        let t_b = tokio::spawn(async move {
+            while let Some(msg) = rx_b.recv().await {
+                if let HubMsg::LeaseStart { lease_id, .. } = msg
+                    && let Some(tx) = h_b.pending_ready.lock().await.remove(&lease_id)
+                {
+                    let _ = tx.send(AgentMsg::LeaseReady {
+                        lease_id: lease_id.clone(),
+                        ok: true,
+                        error: None,
+                        agent_device_token: Some(format!("ad-tok-{lease_id}")),
+                    });
+                }
+            }
+        });
+
+        let app = router(hub.clone());
+
+        // 1. GET /v1/catalog omits "virtualDevices" when true (Option::None).
+        let cat_resp = app
+            .clone()
+            .oneshot(loopback_req(Method::GET, "/v1/catalog", Some(user_tok), None))
+            .await
+            .unwrap();
+        assert_eq!(cat_resp.status(), StatusCode::OK);
+        let cat_json: Value =
+            serde_json::from_slice(&axum::body::to_bytes(cat_resp.into_body(), 16384).await.unwrap()).unwrap();
+        let ios_cat = cat_json["platforms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["platform"] == "ios")
+            .unwrap();
+        assert!(
+            ios_cat.get("virtualDevices").is_none(),
+            "virtualDevices must be omitted when true: {ios_cat}"
+        );
+        // Explicitly false still serializes as `"virtualDevices": false`.
+        let physical_only = CatalogPlatform {
+            platform: Platform::Ios,
+            model_runtimes: BTreeMap::new(),
+            model_classes: BTreeMap::new(),
+            model_workers: BTreeMap::new(),
+            virtual_devices: Some(false),
+        };
+        assert_eq!(serde_json::to_value(&physical_only).unwrap()["virtualDevices"], false);
+
+        // 2. exclude_devices skips excluded device during allocation and reports reason in queue_view.
+        let p_user = hub
+            .principal(IpAddr::V4(Ipv4Addr::LOCALHOST), Some(user_tok))
+            .await
+            .unwrap();
+        let l1 = hub
+            .allocate(
+                &p_user,
+                LeaseRequest {
+                    platform: Some("android".into()),
+                    exclude_devices: vec!["android-a1".into()],
+                    ..LeaseRequest::default()
+                },
+            )
+            .await
+            .ok()
+            .unwrap();
+        assert_eq!(l1.device_id, "android-b1");
+
+        // Excluding both android devices while waiting records "excluded by request" in queue_view.
+        let hub_q = hub.clone();
+        let p_q = p_user.clone();
+        let q_task = tokio::spawn(async move {
+            hub_q
+                .allocate(
+                    &p_q,
+                    LeaseRequest {
+                        platform: Some("android".into()),
+                        exclude_devices: vec!["android-a1".into(), "android-b1".into()],
+                        wait: Some(5),
+                        ..LeaseRequest::default()
+                    },
+                )
+                .await
+        });
+        for _ in 0..50 {
+            if hub.queue_len().await > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let qv = hub.queue_view().await;
+        assert_eq!(qv.waiting.len(), 1);
+        assert!(
+            qv.waiting[0]
+                .reasons
+                .iter()
+                .any(|r| r == "android-a1: excluded by request"),
+            "expected excluded reason in {:?}",
+            qv.waiting[0].reasons
+        );
+        q_task.abort();
+        hub.end_lease(&l1, "released", Some(&p_user), false).await.unwrap();
+
+        // 3. pin_for_lease sets iosSimulatorDeviceSet for isolated simulator and None udid for vphone.
+        let sim_lease = hub
+            .allocate(
+                &p_user,
+                LeaseRequest {
+                    device: Some(sim_dev.id.clone()),
+                    ..LeaseRequest::default()
+                },
+            )
+            .await
+            .ok()
+            .unwrap();
+        let sim_pin = super::super::streams::pin_for_lease(&hub, &sim_lease)
+            .await
+            .ok()
+            .unwrap();
+        assert_eq!(
+            sim_pin.udid_or_serial.as_deref(),
+            Some("11111111-1111-4111-8111-111111111111")
+        );
+        assert_eq!(
+            sim_pin.ios_simulator_device_set.as_deref(),
+            Some("/var/lib/farm/ios/devices")
+        );
+        let vp_lease = hub
+            .allocate(
+                &p_user,
+                LeaseRequest {
+                    device: Some(vphone_dev.id.clone()),
+                    ..LeaseRequest::default()
+                },
+            )
+            .await
+            .ok()
+            .unwrap();
+        let vp_pin = super::super::streams::pin_for_lease(&hub, &vp_lease)
+            .await
+            .ok()
+            .unwrap();
+        assert_eq!(vp_pin.udid_or_serial, None);
+        assert_eq!(vp_pin.name, "vm-01");
+        assert_eq!(vp_pin.ios_simulator_device_set, None);
+
+        // 4. Unauthenticated per-lease GET /v1/leases/{id}/agent-device/health -> 200 while active, 410 after end.
+        let lh = app
+            .clone()
+            .oneshot(loopback_req(
+                Method::GET,
+                &format!("/v1/leases/{}/agent-device/health", sim_lease.id),
+                None,
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(lh.status(), StatusCode::OK);
+        let lh_json: Value =
+            serde_json::from_slice(&axum::body::to_bytes(lh.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(lh_json["ok"], true);
+        assert_eq!(lh_json["service"], "agent-device-proxy");
+        assert_eq!(lh_json["rpcProtocolVersion"], 3);
+
+        hub.end_lease(&sim_lease, "released", Some(&p_user), false)
+            .await
+            .unwrap();
+        hub.end_lease(&vp_lease, "released", Some(&p_user), false)
+            .await
+            .unwrap();
+
+        let lh_gone = app
+            .clone()
+            .oneshot(loopback_req(
+                Method::GET,
+                &format!("/v1/leases/{}/agent-device/health", sim_lease.id),
+                None,
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(lh_gone.status(), StatusCode::GONE);
+
+        // 5. Unified GET /v1/agent-device/health returns service="agent-device-proxy".
+        let uh = app
+            .clone()
+            .oneshot(loopback_req(
+                Method::GET,
+                "/v1/agent-device/health",
+                Some(user_tok),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(uh.status(), StatusCode::OK);
+        let uh_json: Value =
+            serde_json::from_slice(&axum::body::to_bytes(uh.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(uh_json["service"], "agent-device-proxy");
+
+        // 6. Unified lease.allocate / heartbeat / release return BOTH data.lease envelope AND flat fields.
+        let alloc_resp = app
+            .clone()
+            .oneshot(loopback_req(
+                Method::POST,
+                "/v1/agent-device/rpc/checked",
+                Some(user_tok),
+                Some(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "agent_device.lease.allocate",
+                        "params": { "platform": "android", "session": "s-env" }
+                    })
+                    .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(alloc_resp.status(), StatusCode::OK);
+        let alloc_j: Value =
+            serde_json::from_slice(&axum::body::to_bytes(alloc_resp.into_body(), 16384).await.unwrap()).unwrap();
+        assert_eq!(alloc_j["result"]["ok"], true);
+        assert_eq!(alloc_j["result"]["data"]["reused"], false);
+        let lid = alloc_j["result"]["leaseId"].as_str().unwrap().to_string();
+        assert_eq!(alloc_j["result"]["data"]["lease"]["leaseId"], lid);
+        assert_eq!(
+            alloc_j["result"]["data"]["lease"]["deviceId"],
+            alloc_j["result"]["deviceId"]
+        );
+        assert_eq!(
+            alloc_j["result"]["data"]["lease"]["deviceKey"],
+            alloc_j["result"]["deviceId"]
+        );
+        assert_eq!(alloc_j["result"]["data"]["lease"]["platform"], "android");
+
+        let hb_resp = app
+            .clone()
+            .oneshot(loopback_req(
+                Method::POST,
+                "/v1/agent-device/rpc",
+                Some(user_tok),
+                Some(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "agent_device.lease.heartbeat",
+                        "params": { "session": "s-env", "minutes": 20 }
+                    })
+                    .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        let hb_j: Value =
+            serde_json::from_slice(&axum::body::to_bytes(hb_resp.into_body(), 16384).await.unwrap()).unwrap();
+        assert_eq!(hb_j["result"]["ok"], true);
+        assert_eq!(hb_j["result"]["leaseId"], lid);
+        assert_eq!(hb_j["result"]["data"]["lease"]["leaseId"], lid);
+        assert_eq!(hb_j["result"]["data"]["reused"], true);
+
+        let rel_resp = app
+            .clone()
+            .oneshot(loopback_req(
+                Method::POST,
+                "/v1/agent-device/rpc",
+                Some(user_tok),
+                Some(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "agent_device.lease.release",
+                        "params": { "session": "s-env" }
+                    })
+                    .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        let rel_j: Value =
+            serde_json::from_slice(&axum::body::to_bytes(rel_resp.into_body(), 16384).await.unwrap()).unwrap();
+        assert_eq!(rel_j["result"]["ok"], true);
+        assert_eq!(rel_j["result"]["leaseId"], lid);
+        assert_eq!(rel_j["result"]["data"]["lease"]["leaseId"], lid);
+        assert_eq!(rel_j["result"]["data"]["released"], true);
+
+        t_a.abort();
+        t_b.abort();
+    }
+
+    #[tokio::test]
+    async fn streams_checked_rpc_rewrite_unified_uploads_screenshot_mjpeg_logs_and_client_rpc() {
+        use base64::Engine as _;
+        use futures_util::{SinkExt as _, StreamExt as _};
+        use tokio_tungstenite::tungstenite::Message as WsMsg;
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+
+        let admin_tok = "adm-tok-3";
+        let user_tok = "usr-tok-3";
+        let agent_a_tok = "ag-tok-3";
+        let agent_b_tok = "agent-b-secret";
+        let mut cfg = test_hub_config(admin_tok, user_tok, agent_a_tok);
+        cfg.public_url = None;
+        let hub = Hub::open(cfg).await.unwrap();
+        let rx_a = register_fake_agent_and_device(&hub, "agent-a", "android-a1").await;
+        let rx_b = register_fake_agent_and_device(&hub, "agent-b", "android-b1").await;
+
+        // agent-a runs old agent-device 0.21.44 (no /rpc/checked); agent-b runs 0.21.47 (supports /rpc/checked).
+        hub.agents.lock().await.get_mut("agent-a").unwrap().agent_device_version = Some("0.21.44".into());
+        hub.agents.lock().await.get_mut("agent-b").unwrap().agent_device_version = Some("0.21.47".into());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_app = router(hub.clone()).layer(Extension(ViaProxy(false)));
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, server_app.into_make_service_with_connect_info::<SocketAddr>()).await;
+        });
+
+        let png_bytes: Vec<u8> = b"\x89PNG\r\n\x1a\nFAKE_PNG_PAYLOAD_1234567890".to_vec();
+        let jpeg_bytes: Vec<u8> = vec![0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46];
+        let png_b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+        let screenshot_mode = Arc::new(std::sync::atomic::AtomicU8::new(0)); // 0=imageBase64, 1=artifactId
+
+        let spawn_agent = |mut rx: tokio::sync::mpsc::Receiver<HubMsg>,
+                           hub_c: Arc<Hub>,
+                           agent_tok: String,
+                           png: Vec<u8>,
+                           jpg: Vec<u8>,
+                           b64: String,
+                           mode: Arc<std::sync::atomic::AtomicU8>| {
+            let ws_base = format!("ws://{addr}");
+            tokio::spawn(async move {
+                while let Some(msg) = rx.recv().await {
+                    match msg {
+                        HubMsg::LeaseStart { lease_id, .. } => {
+                            if let Some(tx) = hub_c.pending_ready.lock().await.remove(&lease_id) {
+                                let _ = tx.send(AgentMsg::LeaseReady {
+                                    lease_id: lease_id.clone(),
+                                    ok: true,
+                                    error: None,
+                                    agent_device_token: Some(format!("proxy-{lease_id}")),
+                                });
+                            }
+                        }
+                        HubMsg::OpenStream { stream_id, kind, .. } => {
+                            let url = format!("{ws_base}/agent/stream/{stream_id}");
+                            let tok = agent_tok.clone();
+                            let png_c = png.clone();
+                            let jpg_c = jpg.clone();
+                            let b64_c = b64.clone();
+                            let mode_c = mode.clone();
+                            tokio::spawn(async move {
+                                let mut req = url.into_client_request().unwrap();
+                                req.headers_mut()
+                                    .insert(header::AUTHORIZATION, format!("Bearer {tok}").parse().unwrap());
+                                let Ok((mut ws, _)) = tokio_tungstenite::connect_async(req).await else {
+                                    return;
+                                };
+                                match kind {
+                                    crate::proto::StreamKind::Screenshot => {
+                                        // Return empty so hub falls back to screenshot_via_agent_device!
+                                        let _ = ws.send(WsMsg::Close(None)).await;
+                                    }
+                                    crate::proto::StreamKind::Logs { lines, filter, .. } => {
+                                        let sample = format!(
+                                            "I/App: lines={lines}\nE/App: filter={}\n",
+                                            filter.as_deref().unwrap_or("none")
+                                        );
+                                        let _ = ws.send(WsMsg::Binary(sample.into_bytes().into())).await;
+                                        let _ = ws.send(WsMsg::Close(None)).await;
+                                    }
+                                    crate::proto::StreamKind::Mjpeg { .. } => {
+                                        let f1 = crate::agent::stream::encode_len_prefixed(&png_c);
+                                        let f2 = crate::agent::stream::encode_len_prefixed(&jpg_c);
+                                        let _ = ws.send(WsMsg::Binary(f1.into())).await;
+                                        let _ = ws.send(WsMsg::Binary(f2.into())).await;
+                                        let _ = ws.send(WsMsg::Close(None)).await;
+                                    }
+                                    crate::proto::StreamKind::AgentDevice { .. } => {
+                                        let mut raw = Vec::new();
+                                        while let Some(Ok(m)) = ws.next().await {
+                                            if let WsMsg::Binary(b) = m {
+                                                raw.extend_from_slice(&b);
+                                                if let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                                    let hdr_str = String::from_utf8_lossy(&raw[..hdr_end]).to_string();
+                                                    let cl: usize = hdr_str
+                                                        .lines()
+                                                        .find_map(|l| {
+                                                            let (k, v) = l.split_once(':')?;
+                                                            k.eq_ignore_ascii_case("content-length")
+                                                                .then(|| v.trim().parse().ok())?
+                                                        })
+                                                        .unwrap_or(0);
+                                                    if raw.len() >= hdr_end + 4 + cl {
+                                                        let req_line = hdr_str.lines().next().unwrap_or("");
+                                                        let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+                                                        let body = &raw[hdr_end + 4..hdr_end + 4 + cl];
+                                                        let parsed: Value =
+                                                            serde_json::from_slice(body).unwrap_or(Value::Null);
+                                                        let cmd = parsed
+                                                            .pointer("/params/command")
+                                                            .and_then(Value::as_str)
+                                                            .unwrap_or("");
+                                                        let (ctype, resp_body) = if path
+                                                            .contains("/artifacts/art-shot-1")
+                                                        {
+                                                            ("image/png", png_c.clone())
+                                                        } else if cmd == "screenshot" {
+                                                            let m = mode_c.load(std::sync::atomic::Ordering::Relaxed);
+                                                            let body = if m == 0 {
+                                                                json!({
+                                                                    "jsonrpc": "2.0",
+                                                                    "id": 1,
+                                                                    "result": { "data": { "imageBase64": b64_c } }
+                                                                })
+                                                            } else {
+                                                                json!({
+                                                                    "jsonrpc": "2.0",
+                                                                    "id": 1,
+                                                                    "result": { "data": { "artifactId": "art-shot-1" } }
+                                                                })
+                                                            };
+                                                            ("application/json", serde_json::to_vec(&body).unwrap())
+                                                        } else if cmd == "fail_rpc" {
+                                                            (
+                                                                "application/json",
+                                                                serde_json::to_vec(&json!({
+                                                                    "jsonrpc": "2.0",
+                                                                    "id": 1,
+                                                                    "error": { "code": -32000, "message": "boom" }
+                                                                }))
+                                                                .unwrap(),
+                                                            )
+                                                        } else {
+                                                            (
+                                                                "application/json",
+                                                                serde_json::to_vec(&json!({
+                                                                    "jsonrpc": "2.0",
+                                                                    "id": 1,
+                                                                    "result": { "seenPath": path, "seenBodyLen": body.len() }
+                                                                }))
+                                                                .unwrap(),
+                                                            )
+                                                        };
+                                                        let resp = format!(
+                                                            "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                                            resp_body.len()
+                                                        );
+                                                        let mut out = resp.into_bytes();
+                                                        out.extend_from_slice(&resp_body);
+                                                        let _ = ws.send(WsMsg::Binary(out.into())).await;
+                                                        let _ = ws.send(WsMsg::Close(None)).await;
+                                                        break;
+                                                    }
+                                                }
+                                            } else if matches!(m, WsMsg::Close(_)) {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    _ => {
+                                        let _ = ws.send(WsMsg::Close(None)).await;
+                                    }
+                                }
+                            });
+                        }
+                        HubMsg::LeaseEnd { .. } => {}
+                    }
+                }
+            })
+        };
+
+        let ta = spawn_agent(
+            rx_a,
+            hub.clone(),
+            agent_a_tok.into(),
+            png_bytes.clone(),
+            jpeg_bytes.clone(),
+            png_b64.clone(),
+            screenshot_mode.clone(),
+        );
+        let tb = spawn_agent(
+            rx_b,
+            hub.clone(),
+            agent_b_tok.into(),
+            png_bytes.clone(),
+            jpeg_bytes.clone(),
+            png_b64.clone(),
+            screenshot_mode.clone(),
+        );
+
+        let client = FarmClient::new(format!("http://{addr}"), Some(user_tok.into())).unwrap();
+        let lease_a = client
+            .create_lease(
+                &LeaseRequest {
+                    device: Some("android-a1".into()),
+                    agent_device: true,
+                    ..LeaseRequest::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let lease_b = client
+            .create_lease(
+                &LeaseRequest {
+                    device: Some("android-b1".into()),
+                    agent_device: true,
+                    ..LeaseRequest::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        let access_a = lease_a.access.as_ref().unwrap();
+        let access_b = lease_b.access.as_ref().unwrap();
+        let http = reqwest::Client::new();
+
+        // 1. /rpc/checked rewrites -> /agent-device/rpc for agent-a (0.21.44), preserves /rpc/checked for agent-b (0.21.47).
+        let rpc_body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "agent_device.command",
+            "params": { "command": "snapshot", "flags": {} }
+        });
+        let r_old: Value = http
+            .post(format!("{}/rpc/checked", access_a.agent_device_url.as_deref().unwrap()))
+            .bearer_auth(access_a.agent_device_token.as_deref().unwrap())
+            .header("x-agent-device-rpc-protocol", "3")
+            .json(&rpc_body)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(r_old["result"]["seenPath"], "/agent-device/rpc");
+
+        let r_new: Value = http
+            .post(format!("{}/rpc/checked", access_b.agent_device_url.as_deref().unwrap()))
+            .bearer_auth(access_b.agent_device_token.as_deref().unwrap())
+            .header("x-agent-device-rpc-protocol", "3")
+            .json(&rpc_body)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(r_new["result"]["seenPath"], "/agent-device/rpc/checked");
+
+        // Invalid x-agent-device-rpc-protocol header is rejected at the hub with 400.
+        let r_bad = http
+            .post(format!("{}/rpc/checked", access_a.agent_device_url.as_deref().unwrap()))
+            .bearer_auth(access_a.agent_device_token.as_deref().unwrap())
+            .header("x-agent-device-rpc-protocol", "2")
+            .json(&rpc_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_bad.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        // 2. Unified /v1/agent-device/upload/direct/* works with >1 lease via x-agent-device-lease-id AND via lease.agent_device_token!
+        let up_hub: Value = http
+            .put(format!("http://{addr}/v1/agent-device/upload/direct/up-1"))
+            .bearer_auth(user_tok)
+            .header("x-agent-device-lease-id", &lease_b.id)
+            .body("hello-apk")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(up_hub["result"]["seenPath"], "/agent-device/upload/direct/up-1");
+        assert_eq!(up_hub["result"]["seenBodyLen"], 9);
+
+        let up_lease_tok: Value = http
+            .put(format!("http://{addr}/v1/agent-device/upload/direct/up-2"))
+            .bearer_auth(access_a.agent_device_token.as_deref().unwrap())
+            .body("abc")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(up_lease_tok["result"]["seenPath"], "/agent-device/upload/direct/up-2");
+
+        // Artifact download via lease.agent_device_token on unified endpoint also succeeds.
+        let art_bytes = http
+            .get(format!("http://{addr}/v1/agent-device/artifacts/art-shot-1"))
+            .header("x-agent-device-token", access_a.agent_device_token.as_deref().unwrap())
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(art_bytes.as_ref(), png_bytes.as_slice());
+
+        // 3. screenshot_via_agent_device handles both imageBase64 (mode 0) and artifactId fetch (mode 1)!
+        screenshot_mode.store(0, std::sync::atomic::Ordering::Relaxed);
+        let shot_b64 = client.lease_screenshot(&lease_a.id).await.unwrap();
+        assert_eq!(shot_b64, png_bytes);
+
+        screenshot_mode.store(1, std::sync::atomic::Ordering::Relaxed);
+        let shot_art = client.lease_screenshot(&lease_a.id).await.unwrap();
+        assert_eq!(shot_art, png_bytes);
+
+        // 4. serve_mjpeg_stream sniffs PNG vs JPEG per frame!
+        let mjpeg_raw = http
+            .get(format!("http://{addr}/v1/leases/{}/stream.mjpeg", lease_a.id))
+            .bearer_auth(user_tok)
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let mjpeg_str = String::from_utf8_lossy(&mjpeg_raw);
+        assert!(mjpeg_str.contains("Content-Type: image/png\r\n"), "got: {mjpeg_str}");
+        assert!(mjpeg_str.contains("Content-Type: image/jpeg\r\n"), "got: {mjpeg_str}");
+
+        // 5. GET /v1/leases/{id}/logs + FarmClient::lease_logs!
+        let logs = client.lease_logs(&lease_a.id, 123, Some("CRASH")).await.unwrap();
+        assert!(logs.contains("lines=123"));
+        assert!(logs.contains("filter=CRASH"));
+
+        // 6. FarmClient::agent_device_rpc direct HTTP JSON-RPC (no local agent-device CLI)!
+        let rpc_res = client
+            .agent_device_rpc(
+                access_a,
+                "agent_device.command",
+                json!({ "command": "snapshot", "flags": {} }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rpc_res["seenPath"], "/agent-device/rpc");
+
+        let rpc_err = client
+            .agent_device_rpc(
+                access_a,
+                "agent_device.command",
+                json!({ "command": "fail_rpc", "flags": {} }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(rpc_err.code, "JSONRPC_-32000");
+        assert_eq!(rpc_err.message, "boom");
+
+        let no_ad_err = client
+            .agent_device_rpc(&crate::proto::Access::default(), "agent_device.command", json!({}))
+            .await
+            .unwrap_err();
+        assert_eq!(no_ad_err.code, "AGENT_DEVICE_DISABLED");
+
+        ta.abort();
+        tb.abort();
         server.abort();
     }
 }

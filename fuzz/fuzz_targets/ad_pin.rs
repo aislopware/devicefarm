@@ -81,6 +81,7 @@ fuzz_target!(|input: AdPinFuzzInput| {
             }
         }),
         name: "device-leased-01".to_string(),
+        ios_simulator_device_set: None,
     };
 
     if let Ok(out) = pin_rpc(&input.rpc_body, &pin) {

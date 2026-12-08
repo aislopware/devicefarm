@@ -40,7 +40,72 @@ pub const SERVER_RESPONSE: u8 = 0x90;
 
 const MAX_INPUT_FRAME_BYTES: usize = 64 * 1024;
 const MAX_WIRE_FRAME_BYTES: usize = 16 << 20;
+/// Maximum byte length emitted by agent log capture (`1 MiB`).
+pub const MAX_LOGS_BYTES: usize = 1 << 20;
 const FRAME_INTERVAL: Duration = Duration::from_millis(200);
+
+/// Returns `true` when interactive `serve-sim` input forwarding is unavailable for `device`.
+///
+/// Direct iOS touch/key/HID forwarding is not yet bridged on any iOS driver, so all iOS devices
+/// advertise `inputUnavailable: true` rather than silently dropping frames.
+pub fn is_input_unavailable(device: &DeviceInfo) -> bool {
+    device.platform == Platform::Ios
+        || matches!(
+            device.driver,
+            Some(DriverKind::IosPhysical | DriverKind::IosSimulator | DriverKind::Vphone)
+        )
+}
+
+/// Filter `raw` log text case-insensitively by `filter`, keep the last `lines` matching lines,
+/// and cap the UTF-8 output cleanly to `max_bytes` (preserving the newest trailing output).
+pub fn filter_and_cap_logs(raw: &str, lines: u32, filter: Option<&str>, max_bytes: usize) -> String {
+    if lines == 0 || max_bytes == 0 || raw.is_empty() {
+        return String::new();
+    }
+    let needle = filter.map(str::trim).filter(|s| !s.is_empty()).map(str::to_lowercase);
+
+    let mut matched: Vec<&str> = raw
+        .lines()
+        .filter(|line| match &needle {
+            Some(pat) => line.to_lowercase().contains(pat),
+            None => true,
+        })
+        .collect();
+
+    let limit = lines as usize;
+    if matched.len() > limit {
+        matched.drain(..matched.len() - limit);
+    }
+    if matched.is_empty() {
+        return String::new();
+    }
+
+    let mut kept: Vec<&str> = Vec::new();
+    let mut total = 0usize;
+    for line in matched.into_iter().rev() {
+        let needed = line.len() + 1; // line + '\n'
+        if total + needed <= max_bytes {
+            kept.push(line);
+            total += needed;
+        } else if kept.is_empty() {
+            // Single trailing line exceeds max_bytes: keep its valid UTF-8 suffix.
+            let mut start = line.len().saturating_sub(max_bytes);
+            while start < line.len() && !line.is_char_boundary(start) {
+                start += 1;
+            }
+            return line[start..].to_string();
+        } else {
+            break;
+        }
+    }
+    kept.reverse();
+    let mut out = String::with_capacity(total);
+    for line in kept {
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
 
 /// Length-prefix a payload with a big-endian `u32` byte count (`[u32 BE len][payload]`).
 pub fn encode_len_prefixed(payload: &[u8]) -> Vec<u8> {
@@ -399,7 +464,7 @@ where
 {
     let (mut sink, mut stream) = ws.split();
     let (width, height) = parse_screen_dimensions(device);
-    let unavailable = device.driver == Some(DriverKind::IosPhysical);
+    let unavailable = is_input_unavailable(device);
 
     let admitted = encode_len_prefixed(&encode_server_frame(SERVER_ADMITTED, &json!({})));
     sink.send(Message::Binary(admitted.into())).await?;
@@ -486,5 +551,80 @@ async fn dispatch_input_event(event: &InputEvent, ctx: &InputDispatchCtx<'_>, to
                 "direct iOS touch/key input requires agent-device or HID bridge; ignoring frame"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use crate::proto::{DeviceCapabilities, DeviceKind, DeviceState};
+
+    use super::*;
+
+    fn sample_device(platform: Platform, driver: Option<DriverKind>) -> DeviceInfo {
+        DeviceInfo {
+            id: "dev-1".into(),
+            platform,
+            kind: DeviceKind::Virtual,
+            driver,
+            serial: "s-1".into(),
+            model: "Test".into(),
+            name: "Test".into(),
+            os_version: "18.5".into(),
+            class: Some("phone".into()),
+            state: DeviceState::Ready,
+            detail: None,
+            tags: Vec::new(),
+            capabilities: DeviceCapabilities::default(),
+            props: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn input_unavailable_covers_all_ios_drivers_only() {
+        assert!(is_input_unavailable(&sample_device(
+            Platform::Ios,
+            Some(DriverKind::IosPhysical)
+        )));
+        assert!(is_input_unavailable(&sample_device(
+            Platform::Ios,
+            Some(DriverKind::IosSimulator)
+        )));
+        assert!(is_input_unavailable(&sample_device(
+            Platform::Ios,
+            Some(DriverKind::Vphone)
+        )));
+        assert!(is_input_unavailable(&sample_device(Platform::Ios, None)));
+        assert!(!is_input_unavailable(&sample_device(
+            Platform::Android,
+            Some(DriverKind::AndroidUsb)
+        )));
+        assert!(!is_input_unavailable(&sample_device(
+            Platform::Android,
+            Some(DriverKind::AndroidEmulator)
+        )));
+    }
+
+    #[test]
+    fn filter_and_cap_logs_tails_filters_and_caps_cleanly() {
+        let raw = "INFO boot\nWARN retry\nERROR first crash\nINFO ok\nerror second crash\n";
+        assert_eq!(filter_and_cap_logs(raw, 2, None, 1024), "INFO ok\nerror second crash\n");
+        assert_eq!(
+            filter_and_cap_logs(raw, 10, Some("ERROR"), 1024),
+            "ERROR first crash\nerror second crash\n"
+        );
+        assert_eq!(filter_and_cap_logs(raw, 10, Some("no-match"), 1024), "");
+
+        // Byte cap keeps newest complete lines within budget.
+        let capped = filter_and_cap_logs("12345678\nabcdefgh\n", 10, None, 10);
+        assert_eq!(capped, "abcdefgh\n");
+        assert!(capped.len() <= 10);
+
+        // Single huge multi-byte UTF-8 line truncates safely on a char boundary.
+        let huge = "😀".repeat(20);
+        let trunc = filter_and_cap_logs(&huge, 5, None, 10);
+        assert!(trunc.len() <= 10);
+        assert!(trunc.chars().all(|c| c == '😀'));
     }
 }

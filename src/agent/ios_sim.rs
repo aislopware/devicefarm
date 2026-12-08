@@ -1072,4 +1072,77 @@ impl IosSim {
         }
         Ok(out.stdout)
     }
+
+    /// Capture recent simulator logs via `xcrun simctl [--set ...] spawn <udid> log show --last 2m --style compact`.
+    pub async fn logs(&self, d: &DeviceInfo, lines: u32, filter: Option<&str>) -> Result<String> {
+        let limit = lines.clamp(1, 10_000);
+        let out = self
+            .runner
+            .run(self.simctl_spec(
+                &["spawn", &d.serial, "log", "show", "--last", "2m", "--style", "compact"],
+                Duration::from_secs(25),
+            ))
+            .await
+            .context("simctl log show")?;
+        if !out.success() {
+            bail!("simctl log show failed: {}", out.stderr_str().trim());
+        }
+        Ok(super::stream::filter_and_cap_logs(
+            &out.stdout_str(),
+            limit,
+            filter,
+            super::stream::MAX_LOGS_BYTES,
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::runner::{CommandOutput, FakeRunner};
+
+    #[tokio::test]
+    async fn ios_sim_logs_uses_configured_device_set_and_tails() {
+        let runner = Arc::new(FakeRunner::new());
+        runner.on_prefix(
+            "/usr/bin/xcrun",
+            &[
+                "simctl",
+                "--set",
+                "/tmp/farm-sim-set",
+                "spawn",
+                "11111111-1111-4111-8111-111111111111",
+                "log",
+                "show",
+                "--last",
+                "2m",
+                "--style",
+                "compact",
+            ],
+            CommandOutput::ok("line 1 ok\nline 2 CRASH A\nline 3 ok\nline 4 crash B\n"),
+        );
+        let cfg = IosSimConfig {
+            device_set: Some(PathBuf::from("/tmp/farm-sim-set")),
+            ..IosSimConfig::default()
+        };
+        let drv = IosSim::with_runner(cfg, runner, "agent-mac".into());
+        let dev = DeviceInfo {
+            id: "ios-sim-11111111-1111-4111-8111-111111111111".into(),
+            platform: Platform::Ios,
+            kind: DeviceKind::Virtual,
+            driver: Some(DriverKind::IosSimulator),
+            serial: "11111111-1111-4111-8111-111111111111".into(),
+            model: "iPhone 16".into(),
+            name: "iPhone 16".into(),
+            os_version: "18.5".into(),
+            class: Some("phone".into()),
+            state: DeviceState::Ready,
+            detail: None,
+            tags: Vec::new(),
+            capabilities: DeviceCapabilities::default(),
+            props: BTreeMap::new(),
+        };
+        let out = drv.logs(&dev, 1, Some("crash")).await.unwrap();
+        assert_eq!(out, "line 4 crash B\n");
+    }
 }

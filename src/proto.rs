@@ -238,8 +238,8 @@ pub struct CatalogPlatform {
     pub model_classes: BTreeMap<String, String>,
     #[serde(rename = "modelWorkers", default, skip_serializing_if = "BTreeMap::is_empty")]
     pub model_workers: BTreeMap<String, Vec<String>>,
-    #[serde(rename = "virtualDevices", default)]
-    pub virtual_devices: bool,
+    #[serde(rename = "virtualDevices", default, skip_serializing_if = "Option::is_none")]
+    pub virtual_devices: Option<bool>,
 }
 
 /// `GET /v1/catalog`: virtual models/runtimes and concrete templates across connected agents.
@@ -363,6 +363,13 @@ pub enum StreamKind {
     /// Bidirectional length-prefixed binary messages: `[u32 BE len][payload]`, bridged 1:1
     /// to binary WebSocket frames on `WS /v1/leases/{id}/input` (`serve-sim` input protocol).
     Input { lease_id: String },
+    /// Capture recent device logs (UTF-8 text) and close.
+    Logs {
+        lease_id: String,
+        lines: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filter: Option<String>,
+    },
 }
 
 // ---------- public API types ----------
@@ -434,6 +441,9 @@ pub struct LeaseRequest {
     pub lease_id: Option<String>,
     #[serde(default)]
     pub requester: Option<String>,
+    /// Device IDs, serials, or names to exclude from allocation (e.g. for atomic rotation).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_devices: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

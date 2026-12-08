@@ -58,7 +58,7 @@ Follow Onicode's additive backwards-compatible host pattern (`packages/contracts
 | Caller whoami | `GET /v1/whoami` | Returns `WhoAmI`: `{ principal, kind, display_name, node, ip, admin, limits: { max_leases, default_minutes, max_minutes } }` |
 | Scoped identity | `GET /v1/identity` | Returns `IdentityView`: `{ name, role, principal, display_name, admin, limits: { max_leases, default_minutes, max_minutes } }` |
 | Concrete devices | `GET /v1/devices` | Returns `DeviceView[]` with `driver` (`android-usb \| android-emulator \| ios-physical \| ios-simulator \| vphone`), `capabilities` (`{ adb, agent_device, stream, mjpeg, screenshot }`), `online`, `disabled`, `state`, and active lease fields |
-| Virtual catalog | `GET /v1/catalog` | Returns available virtual simulator/emulator models, OS runtimes, device classes, and agents (`SimlockDeviceHost`-compatible shape) |
+| Virtual catalog | `GET /v1/catalog` | Returns available virtual simulator/emulator models, OS runtimes, device classes, and agents (`SimlockDeviceHost`-compatible shape; omits `virtualDevices` when virtual devices are supported and emits `"virtualDevices": false` only for physical-only platforms) |
 | Hub & agent status | `GET /v1/status` | Returns `version`, `agents[]` (with `agent_device_version`, `drained`, and optional `drain_note`), `queue`, optional `victorialogs` |
 | Agent drain / undrain | `POST /v1/agents/{id}/drain`, `POST /v1/agents/{id}/undrain` | Admin-only (`403 ADMIN_ONLY`, blocks handover tokens, `404 AGENT_NOT_FOUND`, `204 No Content`). Optional `{"note": "..."}` on drain. Drained agents are skipped for new leases (surviving reconnects) while existing leases continue unaffected; undrain wakes queued waiters immediately |
 | Queue explainability | `GET /v1/queue` | Returns queued lease requests and per-device refusal/wait reasons (including `"agent '<id>' is drained"` when matching devices sit on a drained host) |
@@ -69,12 +69,13 @@ Follow Onicode's additive backwards-compatible host pattern (`packages/contracts
 ### 3.3 Lease Lifecycle & Screenshots
 | Operation | Endpoint | Details |
 |---|---|---|
-| Acquire / Boot | `POST /v1/leases` | Body: `{ device?, platform?, kind?, class?, model?, os?, min_os?, mode?, except?, baseline?, sticky, ephemeral?, agent_device: true, minutes, wait?, purpose: "onicode:<threadId>", requester: "onicode:<sessionId>", run_id?, lease_id? }`. Supports `Idempotency-Key` header. Dropping the HTTP connection mid-prepare cleanly cancels and releases the lease on the hub. |
+| Acquire / Boot | `POST /v1/leases` | Body: `{ device?, exclude_devices?, platform?, kind?, class?, model?, os?, min_os?, mode?, except?, baseline?, sticky, ephemeral?, agent_device: true, minutes, wait?, purpose: "onicode:<threadId>", requester: "onicode:<sessionId>", run_id?, lease_id? }`. Supports `Idempotency-Key` header and atomic rotation via `exclude_devices`. Dropping the HTTP connection mid-prepare cleanly cancels and releases the lease on the hub. |
 | Keep-alive | `POST /v1/leases/{id}/renew` | Called every 2 minutes by a `FiberMap` up to `maxLeaseMinutes`. Stop and prune on `404`/`410`. |
 | Release / Shutdown | `DELETE /v1/leases/{id}?stop=<bool>` | Set `stop=true` for ephemeral virtual devices or explicit power-off; `stop=false` preserves sticky warm state. |
 | Bulk run cleanup | `DELETE /v1/leases?run=<run_id>` | Releases all active leases and cancels queued requests for a CI/eval run. |
 | Scoped handover | `POST /v1/leases/{id}/handover` | Returns `{ lease_id, token, expires_at, agent_device_url, stream_url, mjpeg_url, input_ws_url }` scoped strictly to one lease. |
-| Screenshot | `GET /v1/leases/{id}/screenshot?format=png` | Accepts hub auth OR lease/handover token. Always returns `image/png` (validates cleanly with Onicode's `extractPng(bytes)`), including real iPhones via their active `agent-device` proxy. |
+| Screenshot | `GET /v1/leases/{id}/screenshot?format=png` | Accepts hub auth OR lease/handover token. Returns PNG (45s hub timeout covering `devicectl` + `idevicescreenshot` fallback), falling back to the lease's `agent-device` proxy (`imageBase64` or `GET /artifacts/{artifactId}`) when needed. |
+| Device logs | `GET /v1/leases/{id}/logs?lines=200&filter=...` | Accepts hub auth OR lease/handover token. Streams recent device logs (`adb logcat -d`, `simctl spawn log show`, or vphone RPC; capped at 1 MiB) as `text/plain; charset=utf-8`. |
 
 ---
 
@@ -84,11 +85,15 @@ Follow Onicode's additive backwards-compatible host pattern (`packages/contracts
 
 1. **Per-Lease Endpoint (Preferred for `FarmDeviceHost`):**
    - `POST /v1/leases` with `agent_device: true` returns `access.agent_device_url` (with proper `https://` scheme and omitted standard `:443`/`:80` port) and `access.agent_device_token`.
+   - `GET /v1/leases/{id}/agent-device/health` is unauthenticated for active leases (`404`/`410` if missing/ended) and returns `{ "ok": true, "service": "agent-device-proxy", "rpcProtocolVersion": 3, "capabilities": ["checked-rpc"] }`.
    - `FarmDeviceHost.agentEndpoint(deviceId)` returns `{ baseUrl: access.agent_device_url, token: access.agent_device_token, agentDeviceId: null }`.
-   - When `agentDeviceId === null`, Onicode's `AgentDeviceClients.ts` and `AgentDeviceShim.ts` omit client-side targeting and let the hub pin every RPC (`POST /rpc` and `POST /rpc/checked`, accepting both `agent_device.command` and `agent-device.command`, up to 64 MiB body) to the leased device.
-   - `POST /upload/preflight` responses are rewritten by the hub so `upload.url` points to `{public_hub_url}/v1/leases/{id}/agent-device/upload/direct/{uploadId}`, allowing remote `agent-device install` of local `.apk`/`.ipa` artifacts.
+   - When `agentDeviceId === null`, Onicode's `AgentDeviceClients.ts` and `AgentDeviceShim.ts` omit client-side targeting and let the hub pin every RPC (`POST /rpc` and `POST /rpc/checked`, accepting both `agent_device.command` and `agent-device.command`, up to 64 MiB body) to the leased device — including re-injecting `iosSimulatorDeviceSet` for isolated simulators and targeting `"device"` for freshly booted vphones without a CoreDevice UDID.
+   - On `POST /rpc/checked`, the hub validates `x-agent-device-rpc-protocol: 3` and automatically rewrites upstream `/rpc/checked` to `/rpc` when the target host runs `agent-device < 0.21.46` (preventing 404s during rolling upgrades).
+   - `POST /upload/preflight` responses have `upload.url` rewritten to `{public_hub_url}{mount_prefix}/upload/direct/{uploadId}` and internal proxy auth headers stripped from `upload.headers` so internal proxy tokens are never leaked.
 2. **Unified `/v1/agent-device` Front (Drop-In Compatibility with `SimlockDeviceHost` & `agent-device open`):**
-   - `ANY /v1/agent-device/{*rest}` accepts `agent_device.lease.allocate`, `heartbeat`, `release`, and `command`, translating them into hub leases automatically.
+   - `GET /v1/agent-device/health` advertises `"service": "agent-device-proxy"`, `"rpcProtocolVersion": 3`, and `"capabilities": ["checked-rpc"]`.
+   - `ANY /v1/agent-device/{*rest}` accepts `agent_device.lease.allocate`, `heartbeat`, `release` (returning both the `agent-device 0.21.47` `{ ok, data: { lease: { leaseId, deviceId, deviceKey, platform, expiresAt }, reused } }` envelope and flat fields), and `command`, translating them into hub leases automatically.
+   - Multi-lease HTTP uploads and artifact downloads (`/upload/direct/*`, `/artifacts/*`) disambiguate via `x-agent-device-lease-id` (or `x-farm-lease-id` / `leaseId` query param) and accept either caller hub auth or the lease's `agent_device_token`.
    - Allows existing `agent-device connect proxy --daemon-base-url <hub>/v1/agent-device` workflows and `scripts/mobile-behavior/pool.ts` to run unmodified against `farm`.
 
 ---
@@ -100,8 +105,8 @@ Follow Onicode's additive backwards-compatible host pattern (`packages/contracts
 | Onicode `DeviceHubProxy` Path | `FarmDeviceHost.upstream()` Target | Wire Protocol |
 |---|---|---|
 | `GET /vendor/serve-sim/helper/<id>/stream.avcc` | `GET {hubUrl}/v1/leases/{leaseId}/stream` | Framed AVCC: `[u32 BE len][u8 tag]` (`1` = `avcC`, `2` = keyframe, `3` = delta, `4` = seed JPEG, `7` = end JSON `{"reason":...}`) |
-| `GET /vendor/serve-sim/helper/<id>/stream.mjpeg` | `GET {hubUrl}/v1/leases/{leaseId}/stream.mjpeg` | `multipart/x-mixed-replace; boundary=frame` (universal fallback when AVCC is unavailable or on iOS WebView mobile) |
-| `WS /vendor/serve-sim/helper/ws?device=<id>` | `WS {hubUrl}/v1/leases/{leaseId}/input` | Binary tagged JSON: server `0x83` admitted, `0x82` `ScreenConfig { width, height, orientation, inputUnavailable? }`; client `0x03` touch, `0x04` button, `0x06` HID key, `0x07` orientation; WS close `4001` on lease end |
+| `GET /vendor/serve-sim/helper/<id>/stream.mjpeg` | `GET {hubUrl}/v1/leases/{leaseId}/stream.mjpeg` | `multipart/x-mixed-replace; boundary=frame` with per-frame magic-byte `Content-Type` (`image/jpeg` or `image/png`; universal fallback when AVCC is unavailable or on iOS WebView mobile) |
+| `WS /vendor/serve-sim/helper/ws?device=<id>` | `WS {hubUrl}/v1/leases/{leaseId}/input` | Binary tagged JSON: server `0x83` admitted, `0x82` `ScreenConfig { width, height, orientation, inputUnavailable? }` (`inputUnavailable: true` for all iOS drivers until iOS HID/touch forwarding is bridged); client `0x03` touch, `0x04` button, `0x06` HID key, `0x07` orientation; WS close `4001` on lease end |
 
 Auth headers on `upstream()` forward the lease's `Authorization: Bearer <handover_or_lease_token>` (or hub Bearer token / Tailscale identity). Both Desktop (`DeviceWorkspace.tsx`, `ThreadPreviewMiniPlayer.tsx`) and Mobile (`threadDevicePreviews.ts`) set `serveSimOnly={host?.kind === "farm" || host?.kind === "simlock"}` and inspect `device.capabilities.stream` / `mjpeg` to pick AVCC or MJPEG automatically.
 

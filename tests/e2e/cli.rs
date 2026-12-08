@@ -55,7 +55,21 @@ async fn cli_json_commands_semantic_exit_codes_and_farm_run() {
     let (c_ins, out_ins, _) = run_cli(None, None, home.path(), &["instructions", "--json"]).await;
     assert_eq!(c_ins, 0);
     let ins: Value = serde_json::from_str(&out_ins).unwrap();
-    assert_eq!(ins["mcp_tools"].as_array().unwrap().len(), 7);
+    assert_eq!(ins["mcp_tools"].as_array().unwrap().len(), 18);
+
+    let (c_set, out_set, _) = run_cli(None, None, home.path(), &["setup", "--dry-run", "--json"]).await;
+    assert_eq!(c_set, 0);
+    let setup_arr: Value = serde_json::from_str(&out_set).unwrap();
+    let setup_list = setup_arr.as_array().unwrap();
+    assert_eq!(setup_list.len(), 4);
+    assert!(setup_list.iter().any(|r| r["target"] == "antigravity"));
+    let codex_row = setup_list.iter().find(|r| r["target"] == "codex").unwrap();
+    assert!(
+        codex_row["mcp_snippet_text"]
+            .as_str()
+            .unwrap()
+            .contains("[mcp_servers.farm]")
+    );
 
     // 3. `farm whoami --json`, `farm status --json`, `farm ls --json`.
     let (c_w, out_w, _) = run_cli(
@@ -128,6 +142,43 @@ async fn cli_json_commands_semantic_exit_codes_and_farm_run() {
     let ho: Value = serde_json::from_str(&out_ho).unwrap();
     assert_eq!(ho["lease_id"], lid);
 
+    // 5b. Optional-target `farm env`, `farm logs`, and `farm screenshot` resolve the single active lease!
+    let (c_env, out_env, _) = run_cli(Some(&farm.base_url), Some(ADMIN_TOKEN), home.path(), &["env", "--json"]).await;
+    assert_eq!(c_env, 0);
+    let env_j: Value = serde_json::from_str(&out_env).unwrap();
+    assert_eq!(env_j["FARM_HUB"], farm.base_url);
+    assert_eq!(env_j["FARM_LEASE"], lid);
+
+    let (c_logs, out_logs, _) = run_cli(
+        Some(&farm.base_url),
+        Some(ADMIN_TOKEN),
+        home.path(),
+        &["logs", "-n", "42", "--filter", "ERR", "--json"],
+    )
+    .await;
+    assert_eq!(c_logs, 0);
+    let logs_j: Value = serde_json::from_str(&out_logs).unwrap();
+    assert_eq!(logs_j["lease_id"], lid);
+    assert!(logs_j["logs"].as_str().unwrap().contains("lines=42"));
+    assert!(logs_j["logs"].as_str().unwrap().contains("filter=ERR"));
+
+    let shot_path = home.path().join("shot.png");
+    let shot_str = shot_path.display().to_string();
+    let (c_shot, out_shot, _) = run_cli(
+        Some(&farm.base_url),
+        Some(ADMIN_TOKEN),
+        home.path(),
+        &["screenshot", "-o", &shot_str, "--json"],
+    )
+    .await;
+    assert_eq!(c_shot, 0);
+    let shot_j: Value = serde_json::from_str(&out_shot).unwrap();
+    assert_eq!(shot_j["lease_id"], lid);
+    assert_eq!(shot_j["device_id"], "android-CLI01");
+    assert_eq!(shot_j["content_type"], "image/png");
+    assert!(shot_j["bytes"].as_u64().unwrap() > 0);
+    assert!(shot_path.is_file());
+
     let (c_rel, _, _) = run_cli(
         Some(&farm.base_url),
         Some(ADMIN_TOKEN),
@@ -171,7 +222,11 @@ async fn cli_json_commands_semantic_exit_codes_and_farm_run() {
 #[tokio::test]
 async fn cli_mcp_stdio_roundtrip_and_auto_release_on_eof() {
     let home = tempfile::tempdir().unwrap();
-    let farm = TestFarm::start(vec![android_device("MCP01", "Pixel 9", "15")]).await;
+    let farm = TestFarm::start(vec![
+        android_device("MCP01", "Pixel 9", "15"),
+        android_device("MCP02", "Pixel 9 Pro", "15"),
+    ])
+    .await;
 
     let mut child = Command::new(BIN)
         .arg("mcp")
@@ -201,11 +256,31 @@ async fn cli_mcp_stdio_roundtrip_and_auto_release_on_eof() {
         serde_json::from_str::<Value>(&line).unwrap()
     };
 
-    let init = write_req(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})).await;
+    let init = write_req(json!({
+        "jsonrpc":"2.0","id":1,"method":"initialize",
+        "params":{"protocolVersion":"2025-11-25"}
+    }))
+    .await;
     assert_eq!(init["result"]["serverInfo"]["name"], "farm");
+    assert_eq!(init["result"]["protocolVersion"], "2025-11-25");
 
     let tools = write_req(json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}})).await;
-    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 7);
+    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 18);
+
+    // Live resource read (`farm://devices`) + prompts/list.
+    let res_devs = write_req(json!({
+        "jsonrpc":"2.0","id":21,"method":"resources/read",
+        "params":{"uri":"farm://devices"}
+    }))
+    .await;
+    assert!(
+        res_devs["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("android-MCP01")
+    );
+    let prompts = write_req(json!({"jsonrpc":"2.0","id":22,"method":"prompts/list","params":{}})).await;
+    assert_eq!(prompts["result"]["prompts"].as_array().unwrap().len(), 3);
 
     let listed = write_req(json!({
         "jsonrpc":"2.0","id":3,"method":"tools/call",
@@ -213,6 +288,7 @@ async fn cli_mcp_stdio_roundtrip_and_auto_release_on_eof() {
     }))
     .await;
     assert_eq!(listed["result"]["isError"], false);
+    assert!(listed["result"]["structuredContent"].is_object());
     assert!(
         listed["result"]["content"][0]["text"]
             .as_str()
@@ -222,10 +298,51 @@ async fn cli_mcp_stdio_roundtrip_and_auto_release_on_eof() {
 
     let leased = write_req(json!({
         "jsonrpc":"2.0","id":4,"method":"tools/call",
-        "params":{"name":"lease_device","arguments":{"platform":"android"}}
+        "params":{"name":"lease_device","arguments":{"platform":"android","device":"android-MCP01","agent_device":true}}
     }))
     .await;
     assert_eq!(leased["result"]["isError"], false);
+    let lid1 = leased["result"]["structuredContent"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // `device_logs` + direct HTTP `agent_device` RPC (zero local CLI needed!).
+    let logs = write_req(json!({
+        "jsonrpc":"2.0","id":41,"method":"tools/call",
+        "params":{"name":"device_logs","arguments":{"lease_id":lid1,"lines":15,"filter":"Fake"}}
+    }))
+    .await;
+    assert_eq!(logs["result"]["isError"], false);
+    assert!(
+        logs["result"]["structuredContent"]["logs"]
+            .as_str()
+            .unwrap()
+            .contains("lines=15")
+    );
+
+    let ad_rpc = write_req(json!({
+        "jsonrpc":"2.0","id":42,"method":"tools/call",
+        "params":{"name":"agent_device","arguments":{"lease_id":lid1,"command":"snapshot"}}
+    }))
+    .await;
+    assert_eq!(ad_rpc["result"]["isError"], false);
+
+    // Atomic `rotate_device` switches cleanly to `android-MCP02`!
+    let rotated = write_req(json!({
+        "jsonrpc":"2.0","id":43,"method":"tools/call",
+        "params":{"name":"rotate_device","arguments":{"lease_id":lid1}}
+    }))
+    .await;
+    assert_eq!(rotated["result"]["isError"], false);
+    assert_eq!(
+        rotated["result"]["structuredContent"]["previous_device_id"],
+        "android-MCP01"
+    );
+    assert_eq!(
+        rotated["result"]["structuredContent"]["lease"]["device_id"],
+        "android-MCP02"
+    );
 
     // Close stdin EOF -> MCP server exits 0 and auto-releases the held lease!
     drop(stdin);

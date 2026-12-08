@@ -11,7 +11,7 @@ One native Rust binary (`farm`) for leasing, isolating, and driving Android and 
 - **Zero-config local mode to multi-machine fleet:** Run `farm` on one laptop with an auto-started local daemon, or deploy `farm hub` + outbound-only `farm agent` nodes across macOS and Linux hosts with Tailscale WhoIs or bearer tokens.
 - **Sticky & ephemeral lifecycles:** Sticky affinity returns the device you used last time (preserving app state while avoiding teammates' home devices), or pass `--ephemeral` / `--baseline` for clean-slate parallel CI and coding-agent runs.
 - **Native Ratatui TUI (`farm` / `farm tui`):** Live SSE-powered terminal dashboard for devices, leases, queue wait reasons, usage analytics, and audit logs — with interactive lease, renew, release, enable/disable, live multi-hub switcher (`H`), agent drain/undrain (`D`), and screenshot actions.
-- **Built for AI agents & CI:** `farm run -- <cmd>` (atomic lease + env injection + auto-renew + signal-safe release), `farm mcp` (stdio MCP server), guarded `farm simctl` / `farm adb` wrappers, structured `--json` output with semantic exit codes, and first-class [Onicode](docs/onicode-integration.md) integration.
+- **Built for AI agents & CI:** `farm run -- <cmd>` (atomic lease + automatic remote ADB bridge connect/disconnect + env injection + auto-renew + signal-safe release), `farm mcp` (MCP `2025-11-25` stdio server with 18 annotated tools, live `farm://*` resources, prompts, progress & cancellation), guarded `farm ad` / `farm adb` / `farm simctl` wrappers, cross-platform `farm logs` / `farm install` / `farm open`, structured `--json` output with semantic exit codes, and first-class [Onicode](docs/onicode-integration.md) integration.
 - **Full ADB & `agent-device` access:** Built-in `adbd` wire bridge (`adb connect`, Android Studio, Gradle, Maestro, scrcpy, `adb reverse`) plus a device-pinned `agent-device` HTTP proxy, scoped handover tokens, and optional live AVCC/MJPEG screen streaming + input.
 - **Auditable & observable:** Append-only SQLite audit log with optional at-least-once outbox shipping to VictoriaLogs.
 
@@ -47,24 +47,30 @@ farm
 farm ls
 farm ls --json
 
-# Run a command with an auto-renewed, auto-released lease
+# Run a command with an auto-renewed, auto-released lease (auto-connects & disconnects remote ADB bridges)
 farm run -p ios --mode slim -- xcodebuild test ...
-farm run -p android --connect -- ./gradlew connectedCheck
+farm run -p android -- ./gradlew connectedCheck
 
 # Manual lease workflow (humans & scripts)
 farm lease -p android --connect
+farm lease -p android --exclude android-BAD01   # rotate away from a specific device
 eval "$(farm lease -p ios --agent-device --env)"
+farm env                                         # prints FARM_HUB, FARM_LEASE, device vars
 farm renew <lease-id> --minutes 60
-farm screenshot <device-id> -o screen.png
+farm screenshot -o screen.png --json             # target optional; defaults to active lease
 farm release all
 
-# Guarded tool passthrough (auto-targets your active lease)
-farm simctl -- io screenshot screen.png
+# Guarded tool passthrough & cross-platform device primitives (auto-target active lease)
+farm ad -- snapshot                              # guarded agent-device CLI with per-lease isolation
 farm adb -- shell getprop ro.build.version.release
+farm simctl -- io screenshot screen.png          # local macOS simulators
+farm install ./app-debug.apk                     # .apk / .app / .ipa across Android & iOS
+farm open https://example.com                    # URL / deep link across Android & iOS
+farm logs -n 200 --filter ERROR                  # recent logs via GET /v1/leases/{id}/logs
 
-# Diagnostics, MCP server, and AI coding-agent skill setup
-farm doctor
-farm setup
+# Diagnostics, MCP server (2025-11-25: 18 tools, resources & prompts), and coding-agent setup
+farm doctor                                      # checks local toolchains + active hub & agents
+farm setup --install-mcp                         # installs SKILL.md + MCP config for Onicode, Claude Code, Codex & Antigravity
 farm mcp
 ```
 

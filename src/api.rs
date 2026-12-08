@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use sse_stream::SseByteStream;
 
 use crate::proto::{
-    ApiErrorBody, AuditEntry, CatalogView, DeviceView, HandoverResponse, HubEvent, IdentityView, LeaseRequest,
+    Access, ApiErrorBody, AuditEntry, CatalogView, DeviceView, HandoverResponse, HubEvent, IdentityView, LeaseRequest,
     LeaseView, QueueView, ReleaseRunResponse, StatusView, Usage, WhoAmI,
 };
 use crate::util::{config_dir, install_tls_provider, is_loopback_url, local_state_dir, split_host, urlencode};
@@ -850,9 +850,22 @@ impl FarmClient {
 
     /// Execute an idempotent `GET` with 1 automatic retry on transient transport/5xx errors.
     async fn send_get(&self, path: &str) -> Result<Response, ApiError> {
+        self.send_get_with_timeout(path, None).await
+    }
+
+    async fn send_get_with_timeout(&self, path: &str, timeout: Option<Duration>) -> Result<Response, ApiError> {
+        let client = if timeout.is_some() {
+            &self.stream_http
+        } else {
+            &self.http
+        };
         let url = self.url(path);
         for attempt in 0..2 {
-            let res = self.attach_auth(self.http.get(&url)).send().await;
+            let mut req = self.attach_auth(client.get(&url));
+            if let Some(dur) = timeout {
+                req = req.timeout(dur);
+            }
+            let res = req.send().await;
             match res {
                 Ok(resp) if resp.status().is_success() => return Ok(resp),
                 Ok(resp) => {
@@ -1137,7 +1150,10 @@ impl FarmClient {
 
     pub async fn screenshot(&self, device_id: &str) -> Result<Vec<u8>, ApiError> {
         let resp = self
-            .send_get(&format!("/v1/devices/{}/screenshot", urlencode(device_id)))
+            .send_get_with_timeout(
+                &format!("/v1/devices/{}/screenshot", urlencode(device_id)),
+                Some(Duration::from_secs(60)),
+            )
             .await?;
         resp.bytes()
             .await
@@ -1147,12 +1163,109 @@ impl FarmClient {
 
     pub async fn lease_screenshot(&self, lease_id: &str) -> Result<Vec<u8>, ApiError> {
         let resp = self
-            .send_get(&format!("/v1/leases/{}/screenshot?format=png", urlencode(lease_id)))
+            .send_get_with_timeout(
+                &format!("/v1/leases/{}/screenshot?format=png", urlencode(lease_id)),
+                Some(Duration::from_secs(60)),
+            )
             .await?;
         resp.bytes()
             .await
             .map(|b| b.to_vec())
             .map_err(|e| ApiError::transport(format!("read lease screenshot: {e}")))
+    }
+
+    /// Fetch recent device logs for an active lease (`GET /v1/leases/{id}/logs`).
+    pub async fn lease_logs(&self, lease_id: &str, lines: u32, filter: Option<&str>) -> ApiResult<String> {
+        let mut path = format!(
+            "/v1/leases/{}/logs?lines={}",
+            urlencode(lease_id),
+            lines.clamp(1, 10_000)
+        );
+        if let Some(f) = filter.map(str::trim).filter(|s| !s.is_empty()) {
+            use std::fmt::Write as _;
+            let _ = write!(path, "&filter={}", urlencode(f));
+        }
+        let resp = self.send_get_with_timeout(&path, Some(Duration::from_secs(60))).await?;
+        resp.text()
+            .await
+            .map_err(|e| ApiError::transport(format!("read lease logs: {e}")))
+    }
+
+    /// Invoke a JSON-RPC 2.0 method directly over a lease's `agent_device_url` without needing
+    /// a local `agent-device` CLI installed.
+    pub async fn agent_device_rpc(&self, access: &Access, method: &str, params: Value) -> ApiResult<Value> {
+        static RPC_ID: AtomicU64 = AtomicU64::new(1);
+
+        let raw_base = access
+            .agent_device_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ApiError {
+                status: 400,
+                code: "AGENT_DEVICE_DISABLED".into(),
+                message: "lease does not have an agent-device endpoint enabled".into(),
+                hint: Some("create the lease with `agent_device = true` (CLI: `--agent-device`)".into()),
+            })?;
+        let base = normalize_proxy_url(&self.base, raw_base);
+        let url = format!("{}/rpc", base.trim_end_matches('/'));
+        let req_id = RPC_ID.fetch_add(1, Ordering::Relaxed);
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": method,
+            "params": params,
+        });
+
+        let mut req = self
+            .stream_http
+            .post(&url)
+            .timeout(Duration::from_secs(180))
+            .json(&payload);
+        let auth_tok = access
+            .agent_device_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(self.token.as_deref());
+        if let Some(tok) = auth_tok {
+            req = req.bearer_auth(tok).header("x-agent-device-token", tok);
+        }
+
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| ApiError::transport(format!("POST {url}: {e}")))?;
+        if !resp.status().is_success() {
+            return Err(Self::parse_error(resp).await);
+        }
+        let val: Value = resp
+            .json()
+            .await
+            .map_err(|e| ApiError::transport(format!("decode agent-device rpc response: {e}")))?;
+        if let Some(err_val) = val.get("error").filter(|v| !v.is_null()) {
+            let rpc_code_num = err_val.get("code").and_then(Value::as_i64);
+            let code = rpc_code_num
+                .map(|c| format!("JSONRPC_{c}"))
+                .or_else(|| err_val.get("code").and_then(Value::as_str).map(str::to_string))
+                .unwrap_or_else(|| "AGENT_DEVICE_RPC_ERROR".into());
+            let message = err_val
+                .get("message")
+                .and_then(Value::as_str)
+                .map_or_else(|| err_val.to_string(), str::to_string);
+            let status = if matches!(rpc_code_num, Some(-32602..=-32600)) {
+                400
+            } else {
+                502
+            };
+            return Err(ApiError {
+                status,
+                code,
+                message,
+                hint: None,
+            });
+        }
+        Ok(val.get("result").cloned().unwrap_or(val))
     }
 
     pub async fn audit(&self, filter: &AuditFilter) -> Result<Vec<AuditEntry>, ApiError> {

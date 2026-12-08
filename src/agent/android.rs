@@ -382,4 +382,71 @@ impl Android {
     pub async fn screenshot(&self, d: &DeviceInfo) -> Result<Vec<u8>> {
         self.exec_out(&d.serial, "screencap -p").await
     }
+
+    /// Capture recent Android logcat output (`logcat -d -t <lines>`), filtered and capped at 1 MiB.
+    pub async fn logs(&self, d: &DeviceInfo, lines: u32, filter: Option<&str>) -> Result<String> {
+        let limit = lines.clamp(1, 10_000);
+        let raw = if self.use_tcp_adb {
+            let cmd = format!("logcat -d -t {limit}");
+            let bytes = tokio::time::timeout(Duration::from_secs(20), adb::exec_out(&d.serial, &cmd))
+                .await
+                .map_err(|_| anyhow::anyhow!("adb logcat timed out"))??;
+            String::from_utf8_lossy(&bytes).into_owned()
+        } else {
+            let limit_str = limit.to_string();
+            let out = self
+                .runner
+                .run(
+                    CommandSpec::new(self.adb_bin())
+                        .args(["-s", &d.serial, "logcat", "-d", "-t", &limit_str])
+                        .timeout(Duration::from_secs(20)),
+                )
+                .await?;
+            if !out.success() {
+                bail!("adb logcat failed: {}", out.stderr_str().trim());
+            }
+            out.stdout_str().into_owned()
+        };
+        Ok(super::stream::filter_and_cap_logs(
+            &raw,
+            limit,
+            filter,
+            super::stream::MAX_LOGS_BYTES,
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::runner::{CommandOutput, FakeRunner};
+
+    #[tokio::test]
+    async fn android_logs_invokes_logcat_and_filters() {
+        let runner = Arc::new(FakeRunner::new());
+        runner.on_prefix(
+            "adb",
+            &["-s", "SER01", "logcat", "-d", "-t", "50"],
+            CommandOutput::ok("I/App: started\nE/App: NullPointerException\nD/App: done\n"),
+        );
+        let drv = Android::with_runner(AndroidConfig::default(), runner.clone());
+        let dev = DeviceInfo {
+            id: "android-SER01".into(),
+            platform: Platform::Android,
+            kind: DeviceKind::Real,
+            driver: Some(DriverKind::AndroidUsb),
+            serial: "SER01".into(),
+            model: "Pixel".into(),
+            name: "Pixel".into(),
+            os_version: "15".into(),
+            class: Some("phone".into()),
+            state: DeviceState::Ready,
+            detail: None,
+            tags: Vec::new(),
+            capabilities: DeviceCapabilities::default(),
+            props: BTreeMap::new(),
+        };
+        let filtered = drv.logs(&dev, 50, Some("nullpointer")).await.unwrap();
+        assert_eq!(filtered, "E/App: NullPointerException\n");
+    }
 }

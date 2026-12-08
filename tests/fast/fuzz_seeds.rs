@@ -16,7 +16,7 @@ use farm::hub::identity::parse_whois;
 use farm::hub::proxyproto;
 use farm::hub::streams::rewrite_preflight_upload_url;
 use farm::mcp::{McpState, handle_rpc};
-use farm::passthrough::{build_adb_args, build_simctl_args};
+use farm::passthrough::{build_ad_args, build_adb_args, build_simctl_args};
 use farm::proto::{AgentMsg, HubMsg, LeaseRequest, Platform};
 use farm::tui::state::Msg;
 use farm::tui::update::update;
@@ -53,11 +53,13 @@ async fn replay_all_fuzz_seeds_without_panicking() {
         platform: Platform::Android,
         udid_or_serial: Some("TESTANDROID01".into()),
         name: "Pixel 9".into(),
+        ios_simulator_device_set: None,
     };
     let ios_pin = Pin {
         platform: Platform::Ios,
         udid_or_serial: Some("11111111-1111-4111-8111-111111111111".into()),
         name: "iPhone 16".into(),
+        ios_simulator_device_set: None,
     };
 
     let Ok(targets) = std::fs::read_dir(&seeds_root) else {
@@ -100,6 +102,7 @@ async fn replay_all_fuzz_seeds_without_panicking() {
                     let args: Vec<String> = as_str.split('\0').map(str::to_string).collect();
                     let _ = build_simctl_args("11111111-1111-4111-8111-111111111111", Some("/tmp/set"), &args);
                     let _ = build_adb_args("TESTANDROID01", Some(5038), &args);
+                    let _ = build_ad_args("lease-1", "/tmp/farm-ad-lease-1", &args);
                 }
                 "stream_framing" => {
                     let _ = decode_video_frame(&data);

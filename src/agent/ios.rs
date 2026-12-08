@@ -582,7 +582,7 @@ impl Ios {
                         "--destination",
                         &tmp_str,
                     ])
-                    .timeout(Duration::from_secs(30)),
+                    .timeout(Duration::from_secs(25)),
             )
             .await;
 
@@ -614,7 +614,7 @@ impl Ios {
             .run(
                 CommandSpec::new("idevicescreenshot")
                     .args(["-u", udid, &tmp_str])
-                    .timeout(Duration::from_secs(20)),
+                    .timeout(Duration::from_secs(15)),
             )
             .await;
 
@@ -655,6 +655,42 @@ impl Ios {
             .ok_or_else(|| anyhow!("no image data"))?;
         Ok(base64::engine::general_purpose::STANDARD.decode(data)?)
     }
+
+    /// Best-effort log capture for vphones (via RPC) or an actionable explanation when host log
+    /// capture requires `agent-device`.
+    pub async fn logs(&self, d: &DeviceInfo, lines: u32, filter: Option<&str>) -> Result<String> {
+        let limit = lines.clamp(1, 10_000);
+        if d.kind == DeviceKind::Virtual {
+            if let Ok(r) = self
+                .rpc(
+                    &d.serial,
+                    "device.logs",
+                    serde_json::json!({ "lines": limit }),
+                    Duration::from_secs(10),
+                )
+                .await
+                && let Some(raw) = r
+                    .as_str()
+                    .or_else(|| r.get("logs").and_then(Value::as_str))
+                    .or_else(|| r.get("text").and_then(Value::as_str))
+            {
+                return Ok(super::stream::filter_and_cap_logs(
+                    raw,
+                    limit,
+                    filter,
+                    super::stream::MAX_LOGS_BYTES,
+                ));
+            }
+            return Ok(format!(
+                "Direct host log capture is not supported by vphone {} ({}); use `agent-device` for iOS logs.\n",
+                d.name, d.serial
+            ));
+        }
+        Ok(format!(
+            "Direct host log capture is not available for physical iOS device {} ({}); use `agent-device` or `xcrun devicectl` on the host.\n",
+            d.name, d.serial
+        ))
+    }
 }
 
 struct TempFileGuard(PathBuf);
@@ -678,4 +714,51 @@ fn read_screenshot_bytes(path: &std::path::Path, stdout: &[u8]) -> Option<Vec<u8
         return Some(bytes);
     }
     is_png_or_jpeg(stdout).then(|| stdout.to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::runner::FakeRunner;
+
+    #[tokio::test]
+    async fn ios_logs_returns_actionable_message_for_physical_and_vphone_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = IosConfig {
+            vphone_home: Some(dir.path().display().to_string()),
+            vphone_machines: Some(dir.path().display().to_string()),
+            ..IosConfig::default()
+        };
+        let drv = Ios::with_runner(cfg, Arc::new(FakeRunner::new()));
+
+        let physical = DeviceInfo {
+            id: "ios-00008030-000E441C0A98802E".into(),
+            platform: Platform::Ios,
+            kind: DeviceKind::Real,
+            driver: Some(DriverKind::IosPhysical),
+            serial: "00008030-000E441C0A98802E".into(),
+            model: "iPhone 15".into(),
+            name: "Lab iPhone".into(),
+            os_version: "18.5".into(),
+            class: Some("phone".into()),
+            state: DeviceState::Ready,
+            detail: None,
+            tags: Vec::new(),
+            capabilities: DeviceCapabilities::default(),
+            props: BTreeMap::new(),
+        };
+        let msg = drv.logs(&physical, 100, None).await.unwrap();
+        assert!(msg.contains("agent-device"));
+
+        let vphone = DeviceInfo {
+            id: "ios-vphone-vm-1".into(),
+            kind: DeviceKind::Virtual,
+            driver: Some(DriverKind::Vphone),
+            serial: "vm-1".into(),
+            name: "vm-1".into(),
+            ..physical
+        };
+        let vp_msg = drv.logs(&vphone, 100, None).await.unwrap();
+        assert!(vp_msg.contains("agent-device"));
+    }
 }

@@ -3,11 +3,38 @@
 //! panic and must never smuggle blocked flags, blocked subcommands, or foreign device selectors.
 
 use arbitrary::Arbitrary;
-use farm::passthrough::{build_adb_args, build_simctl_args};
+use farm::passthrough::{build_ad_args, build_adb_args, build_simctl_args};
 use libfuzzer_sys::fuzz_target;
 
 const LEASED_UDID: &str = "11111111-2222-3333-4444-555555555555";
 const LEASED_SERIAL: &str = "EMU-LEASED-5586";
+const LEASED_ID: &str = "lease-fuzz-1";
+const AD_STATE_DIR: &str = "/tmp/farm-ad-fuzz";
+
+const AD_BLOCKED: &[&str] = &[
+    "connect",
+    "disconnect",
+    "daemon",
+    "proxy",
+    "serve",
+    "doctor",
+    "setup",
+    "upgrade",
+];
+
+const AD_BLOCKED_FLAGS: &[&str] = &[
+    "--daemon-base-url",
+    "--daemon-auth-token",
+    "--session",
+    "--state-dir",
+    "--udid",
+    "--serial",
+    "--device",
+    "--ios-simulator-device-set",
+    "--platform",
+    "-s",
+    "-u",
+];
 
 const SIMCTL_BLOCKED: &[&str] = &[
     "create",
@@ -60,6 +87,7 @@ struct PassthroughFuzzInput {
     sim_args: Vec<String>,
     adb_port: Option<u16>,
     adb_args: Vec<String>,
+    ad_args: Vec<String>,
     arbitrary_udid: String,
     arbitrary_serial: String,
 }
@@ -132,7 +160,31 @@ fuzz_target!(|input: PassthroughFuzzInput| {
         }
     }
 
+    if let Ok(args) = build_ad_args(LEASED_ID, AD_STATE_DIR, &input.ad_args) {
+        assert_eq!(args.first().map(String::as_str), Some("--session"));
+        assert_eq!(args.get(1).map(String::as_str), Some("farm-lease-fuzz-1"));
+        assert_eq!(args.get(2).map(String::as_str), Some("--state-dir"));
+        assert_eq!(args.get(3).map(String::as_str), Some(AD_STATE_DIR));
+        let subcmd = args
+            .get(4)
+            .expect("ad output contains subcommand")
+            .to_ascii_lowercase();
+        assert!(!subcmd.starts_with('-'));
+        assert!(!AD_BLOCKED.contains(&subcmd.as_str()));
+        for arg in &args[5..] {
+            if arg == "--" {
+                break;
+            }
+            let low = arg.to_ascii_lowercase();
+            for blocked in AD_BLOCKED_FLAGS {
+                assert_ne!(low, *blocked);
+                assert!(!low.starts_with(&format!("{blocked}=")));
+            }
+        }
+    }
+
     // Exercise arbitrary selector validation paths too (must never panic).
     let _ = build_simctl_args(&input.arbitrary_udid, None, &input.sim_args);
     let _ = build_adb_args(&input.arbitrary_serial, input.adb_port, &input.adb_args);
+    let _ = build_ad_args(&input.arbitrary_udid, &input.arbitrary_serial, &input.ad_args);
 });
