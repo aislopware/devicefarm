@@ -1,0 +1,40 @@
+---
+source: tests/fast/tui_render.rs
+expression: "buffer_to_text(&render_buffer(&state, 120, 36))"
+---
+ farm  [1] Overview [2] Devices (3) [3] Leases (1) [4] Usage [5] Audit          Q:1 ● LIVE Alice Example [Admin] v0.2.0
+← Devices > ● Test Pixel 9 [In use]
+ Pixel 9 · Android 15 · physical · usb · on agent-1   [l] Lease [e] Renew [x] Release [y] Access [S] Shot [d] Disable
+╭ Leases (30d) ──────────────╮╭ Device Time ───────────────╮╭ Holders ───────────────────╮╭ Busy (30d) ────────────────╮
+│2                           ││40 min                      ││2                           ││0.09%                       │
+│                            ││                            ││██████████████ ██████       ││                            │
+│Last 30 days                ││20m avg/lease               ││Most: bob@example.com, 30 m…││Held by alice@example.com   │
+╰────────────────────────────╯╰────────────────────────────╯╰────────────────────────────╯╰────────────────────────────╯
+╭ Leased Now · ends in 20m ────────────────────────────────────────────────────────────────────────────────────────────╮
+│Holder: alice@example.com   Since: Jun 15 14:56 (10m)   Lease: lease0000001                                           │
+│Purpose: smoke test                                                                                                   │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭ Leases (30d · 2) ──────────────────────────────────────────────────────╮╭ Device Details ────────────────────────────╮
+│  Started        Held By          Purpose          Status      Duration ││Name       Test Pixel 9                    ▲│
+│▸ Jun 15 14:56   alice@example.c… smoke test       [Active]    10m      ││Model      Pixel 9                         █│
+│  Jun 15 13:06   bob@example.com  regression       [Released]  30m      ││System     Android 15                      █│
+│                                                                        ││Kind       real                            █│
+│                                                                        ││Driver     usb                             █│
+│                                                                        ││Serial     TESTANDROID01                   █│
+│                                                                        ││Agent      agent-1                         █│
+│                                                                        ││Caps       adb · agent-device · avcc ·     █│
+│                                                                        ││mjpeg · shot                               █│
+│                                                                        ││ADB port   15001                           █│
+│                                                                        ││Class      phone                           ║│
+╰────────────────────────────────────────────────────────────────────────╯│agent-dev  0.14.0                          ▼│
+╭ Activity (3) ──────────────────────────────────────────────────────────╮╰────────────────────────────────────────────╯
+│▸ Jun 15 15:04 [adb.denied] bob@example.c… · lease belongs to alice@exam│╭ Who Used It (2) ───────────────────────────╮
+│  Jun 15 14:56 [lease.create] alice@example… · 30m · sticky             ││bob@example.c… ██████████████████  30 min   │
+│  Jun 15 14:06 [agent.connect] system · agent-1 connected               ││alice@example… ██████░░░░░░░░░░░░  10 min   │
+│                                                                        ││                                            │
+│                                                                        ││                                            │
+│                                                                        ││                                            │
+│                                                                        ││                                            │
+│                                                                        ││                                            │
+╰────────────────────────────────────────────────────────────────────────╯╰────────────────────────────────────────────╯
+Esc back  Tab pane  l lease  e/x renew/rel  a adb  y access  S shot  d admin  A audit

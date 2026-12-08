@@ -1,0 +1,29 @@
+---
+source: tests/fast/protocol.rs
+expression: lease_view
+---
+{
+  "id": "lease0000001",
+  "device_id": "android-TESTANDROID01",
+  "platform": "android",
+  "device_name": "ExampleCorp Pixel 9",
+  "principal": "alice@example.com",
+  "purpose": "e2e",
+  "run_id": "ci-run-42",
+  "label": "smoke",
+  "created_at": 1750000000,
+  "expires_at": 1750001800,
+  "ended_at": null,
+  "end_reason": null,
+  "sticky_hit": true,
+  "access": {
+    "adb": "farm.example.com:15001",
+    "agent_device_url": "https://farm.example.com/v1/leases/lease0000001/agent-device",
+    "agent_device_token": "ad-token-example",
+    "device_selector": "farm.example.com:15001",
+    "stream_url": "https://farm.example.com/v1/leases/lease0000001/stream",
+    "mjpeg_url": "https://farm.example.com/v1/leases/lease0000001/stream.mjpeg",
+    "input_ws_url": "wss://farm.example.com/v1/leases/lease0000001/input",
+    "screenshot_url": "https://farm.example.com/v1/leases/lease0000001/screenshot"
+  }
+}

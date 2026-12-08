@@ -1,0 +1,22 @@
+{
+  "result": {
+    "apps": [
+      {
+        "bundleIdentifier": "com.apple.mobilesafari",
+        "internal": true
+      },
+      {
+        "bundleIdentifier": "com.apple.Preferences",
+        "internal": false
+      },
+      {
+        "bundleIdentifier": "com.example.existing",
+        "internal": false
+      },
+      {
+        "bundleIdentifier": "com.example.testapp",
+        "internal": false
+      }
+    ]
+  }
+}

@@ -1,0 +1,40 @@
+---
+source: tests/fast/tui_render.rs
+expression: "buffer_to_text(&render_buffer(&state, 120, 36))"
+---
+ farm  [1] Overview [2] Devices (3) [3] Leases (1) [4] Usage [5] Audit          Q:1 ● LIVE Alice Example [Admin] v0.2.0
+ 3 devices on 2 agents  · 1 queued
+╭ In Use ──────────╮╭ Free Now ────────╮╭ Needs a Look ────╮╭ Leases (24h) ────╮╭ Device Time (24h)╮╭ Agents Online ───╮
+│1 / 3             ││1                 ││1                 ││2                 ││5.0 h             ││2 / 2             │
+│██████            ││██████            ││██████            ││                  ││█▆▅▄              ││█████████ ████████│
+│alice@example.com ││0 Android · 1 iOS ││Lab iPhone: Unava…││2 holders         ││Busiest: Test Pix…││Q:1 · local audit │
+╰──────────────────╯╰──────────────────╯╰──────────────────╯╰──────────────────╯╰──────────────────╯╰──────────────────╯
+╭ Devices in Use (24h)╭ Command Palette (Ctrl+K) ────────────────────────────────────────────────╮─────────────────────╮
+│25%  │               │> pix                                                                     │ple… [Active] 10m ago│
+│     │               │▸ [Devices] Test Pixel 9  android 15 · agent-1 · In use                   │… [Released] 2h ago ·│
+│     │               │                                                                          │                     │
+│     │               │                                                                          │                     │
+│     │               │                                                                          │                     │
+│     │               │                                                                          │                     │
+│     │               │                                                                          │                     │
+│     │               │                                                                          │                     │
+│     │               │                                                                          │                     │
+│     │               │                                                                          │                     │
+│     │               │                                                                          │                     │
+│     │               │                                                                          │                     │
+│12.5%│               │                                                                          │─────────────────────╯
+│     │               │                                                                          │─────────────────────╮
+│     │               │                                                                          │ESTANDROID01: …      │
+│     │               │                                                                          │                     │
+│     │               │                                                                          │                     │
+│     │               │                                                                          │                     │
+│     │               │                                                                          │                     │
+│     │               │Enter open · ↑/↓ move · Esc close                                         │─────────────────────╯
+│     │               ╰──────────────────────────────────────────────────────────────────────────╯─────────────────────╮
+│     │                                                          ⠉⠢  ││▸ ● agent-1  lab-host-1.example.com · 1 dev · ad│
+│     │                                                              ││  ● agent-2  lab-host-2.example.com · 2 dev · ad│
+│0%   │                                                              ││                                                │
+│     └──────────────────────────────────────────────────────────────││                                                │
+│Jun 08                           Jun 12                       Jun 15││                                                │
+╰────────────────────────────────────────────────────────────────────╯╰────────────────────────────────────────────────╯
+Tab pane  Enter open  p platform  A agent  n lease  r refresh  Ctrl+K palette  ? help  q quit

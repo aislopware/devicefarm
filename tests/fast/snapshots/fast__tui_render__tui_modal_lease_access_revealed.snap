@@ -1,0 +1,40 @@
+---
+source: tests/fast/tui_render.rs
+expression: revealed_text
+---
+ farm  [1] Overview [2] Devices (3) [3] Leases (1) [4] Usage [5] Audit          Q:1 ● LIVE Alice Example [Admin] v0.2.0
+ 3 devices on 2 agents  · 1 queued
+╭ In Use ──────────╮╭ Free Now ────────╮╭ Needs a Look ────╮╭ Leases (24h) ────╮╭ Device Time (24h)╮╭ Agents Online ───╮
+│1 / 3             ││1                 ││1                 ││2                 ││5.0 h             ││2 / 2             │
+│██████            ││██████            ││██████            ││                  ││█▆▅▄              ││█████████ ████████│
+│alice@example.com ││0 Android · 1 iOS ││Lab iPhone: Unava…││2 holders         ││Busiest: Test Pix…││Q:1 · local audit │
+╰──────────────────╯╰──────────────────╯╰──────────────────╯╰──────────────────╯╰──────────────────╯╰──────────────────╯
+╭ Devices in Use (2╭ Lease Access · lease0000001 ───────────────────────────────────────────────────╮──────────────────╮
+│25%  │            │Device: Test Pixel 9 (android-TESTANDROID01) · expires in 20m                   │… [Active] 10m ago│
+│     │            │                                                                                │Released] 2h ago ·│
+│     │            │export FARM_LEASE=lease0000001                                                  │                  │
+│     │            │export ANDROID_SERIAL=farm.example.com:15001                                    │                  │
+│     │            │export                                                                          │                  │
+│     │            │AGENT_DEVICE_DAEMON_BASE_URL=https://farm.example.com/v1/leases/lease0000001/age│                  │
+│     │            │nt-device                                                                       │                  │
+│     │            │export AGENT_DEVICE_DAEMON_AUTH_TOKEN=ad-secret-token-0123456789abcdef          │                  │
+│     │            │export E2E_ANDROID_DEVICE=farm.example.com:15001                                │                  │
+│     │            │                                                                                │                  │
+│     │            │AVCC stream:  https://farm.example.com/v1/leases/lease0000001/stream            │                  │
+│     │            │MJPEG stream: https://farm.example.com/v1/leases/lease0000001/stream.mjpeg      │                  │
+│12.5%│            │                                                                                │──────────────────╯
+│     │            │                                                                                │──────────────────╮
+│     │            │[c] Copy env  [t] Reveal/mask  [h] Mint handover  [a] Run adb connect  [x] Copy │ANDROID01: …      │
+│     │            │adb  [Esc] Close                                                                │                  │
+│     │            │                                                                                │                  │
+│     │            │                                                                                │                  │
+│     │            │                                                                                │                  │
+│     │            │                                                                                │──────────────────╯
+│     │            ╰────────────────────────────────────────────────────────────────────────────────╯──────────────────╮
+│     │                                                          ⠉⠢  ││▸ ● agent-1  lab-host-1.example.com · 1 dev · ad│
+│     │                                                              ││  ● agent-2  lab-host-2.example.com · 2 dev · ad│
+│0%   │                                                              ││                                                │
+│     └──────────────────────────────────────────────────────────────││                                                │
+│Jun 08                           Jun 12                       Jun 15││                                                │
+╰────────────────────────────────────────────────────────────────────╯╰────────────────────────────────────────────────╯
+Tab pane  Enter open  p platform  A agent  n lease  r refresh  Ctrl+K palette  ? help  q quit

@@ -1,0 +1,5 @@
+INFO    | Storing crashdata in: /tmp/emu-crash.db
+WARNING | Checking for updates disabled
+Pixel_9_API_35
+Tablet_API_34
+Excluded_AVD

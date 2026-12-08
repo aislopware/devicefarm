@@ -1,0 +1,74 @@
+[package]
+name = "farm-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+arbitrary = { version = "1.5.0", features = ["derive"] }
+crossterm = "0.29.0"
+farm = { path = ".." }
+libfuzzer-sys = "0.4"
+ratatui = { version = "0.30.2", default-features = false, features = ["layout-cache", "underline-color"] }
+serde = "1"
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "net", "time"] }
+
+[[bin]]
+name = "adb_header"
+path = "fuzz_targets/adb_header.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "protocol_json"
+path = "fuzz_targets/protocol_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "text_parsers"
+path = "fuzz_targets/text_parsers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ad_pin"
+path = "fuzz_targets/ad_pin.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cli_passthrough"
+path = "fuzz_targets/cli_passthrough.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "stream_framing"
+path = "fuzz_targets/stream_framing.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mcp_jsonrpc"
+path = "fuzz_targets/mcp_jsonrpc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tui_events"
+path = "fuzz_targets/tui_events.rs"
+test = false
+doc = false
+bench = false

@@ -1,0 +1,40 @@
+---
+source: tests/fast/tui_render.rs
+expression: "buffer_to_text(&render_buffer(&state, 120, 36))"
+---
+ farm  [1] Overview [2] Devices (3) [3] Leases (1) [4] Usage [5] Audit          Q:1 ● LIVE Alice Example [Admin] v0.2.0
+ Range:  24h  7d  30d  90d   │ View: Table  │ Scope: All
+╭ Leases ────────────────────╮╭ Device Time ───────────────╮╭ Holders ───────────────────╮╭ Failed Prepare ────────────╮
+│2                           ││5.0 h                       ││2                           ││0                           │
+│                           █││                           █││                            ││                            │
+│Last 7 days · 1 active      ││20m avg/lease               ││Most: alice@example.com, 3.…││0% of leases failed         │
+╰────────────────────────────╯╰────────────────────────────╯╰────────────────────────────╯╰────────────────────────────╯
+ QUEUED  ci (Pixel, 45s): android-TESTANDROID01: leased by alice@example.com
+
+ Search: holder, purpose, device, lease id…  │ Status: Any status
+╭ Leases (2) ──────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│  Started        Device                   Lease        Held By          Purpose                  Status      Duration │
+│▸ Jun 15 14:56   ● Test Pixel 9           lease0000001 alice@example.c… smoke test [sticky]      [Active]    10m      │
+│  Jun 15 13:06   ◆ iPhone 16              lease0000002 bob@example.com  regression               [Released]  30m      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+ 2 leases · 40 min device time · 2 holders · 1 sticky
+[/] range  v table/gantt  m mine/all  f status  / search  e/x renew/rel  y access  E csv  ? help

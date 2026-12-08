@@ -1,0 +1,119 @@
+# Onicode Integration Spec (`FarmDeviceHost`)
+
+This document specifies how [`aislopware/onicode`](https://github.com/aislopware/onicode) integrates with `devicefarm` (`farm`) as a first-class device source, superseding `SimlockDeviceHost` while keeping full compatibility with Onicode's Code Mode (`device.*`), MCP device toolkit, Desktop Device Workspace, and Mobile preview player.
+
+---
+
+## 1. Integration Strategy
+
+Onicode is a TypeScript / Effect monorepo — **do not** integrate `devicefarm` as a Rust crate dependency. Support two clean modes:
+
+1. **Remote Hub / Fleet Mode (Primary — zero CLI dependency on the Onicode server):**
+   - `apps/server/src/device/FarmDeviceHost.ts` communicates directly over HTTP/SSE/WS using Effect `HttpClient` and `DeviceHubProxy` `upstream()`.
+   - Works against any self-hosted `farm hub` over Tailscale (zero-token WhoIs) or HTTPS + Bearer token.
+2. **Local Zero-Config Mode (Optional — single-machine simulator/emulator pooling):**
+   - Pin prebuilt `farm` release binaries in `apps/server/src/tools/pinnedTools.json` via `PinnedTool.ts` (matching `obu` / `cua-driver`) using the versioned release archives (`farm-v<ver>-<target>.tar.gz` + `.sha256`).
+   - Onicode connects to the auto-started local `farm daemon` (loopback TCP `127.0.0.1:<port>` + `0600` local bearer token under `~/.farm` / `$FARM_HOME`) to pool local iOS Simulators, Android Emulators, and USB devices with sticky or ephemeral leases.
+
+---
+
+## 2. Contracts & Settings (`packages/contracts`)
+
+Follow Onicode's additive backwards-compatible host pattern (`packages/contracts/src/device.ts`, `settings.ts`, `rpc.ts`):
+
+- Add `FarmDeviceHostConfig` (`kind: "farm"`):
+  - `id: string`
+  - `label: string`
+  - `hubUrl: string` (HTTPS URL, e.g. `https://farm.example.ts.net`, or `http://127.0.0.1:<port>` for local daemon)
+  - `token?: SettingsSecretValue` (**optional** — omitted when authenticating via Tailscale WhoIs!)
+  - `sticky: boolean` (default `true`; maps to `LeaseRequest.sticky`)
+  - `ephemeral?: boolean` (default `false`; clean-slate clone per session)
+  - `maxLeases?: number` (validated against `GET /v1/identity` / `GET /v1/whoami` `limits.max_leases`)
+  - `maxLeaseMinutes?: number` (validated against `limits.max_minutes`)
+  - `iosMode?: "slim" | "full"` (default `"slim"` for virtual iOS simulators)
+- Add top-level `farmDeviceHosts` setting array + `farmHosts` wire field + `supportsFarmHosts` capability flag (do not break existing `hosts`, `easHosts`, `simlockHosts`).
+- Add `device.farmIdentity` RPC accepting `{ hubUrl, token? }`:
+  - Calls `GET {hubUrl}/v1/whoami` (returns `{ principal, kind, display_name, node, ip, admin, limits }`) or `GET {hubUrl}/v1/identity` (returns `{ name, role, principal, display_name, admin, limits }`) with optional `Authorization: Bearer <token>`.
+  - `limits` has `{ max_leases, default_minutes, max_minutes }`.
+  - Enables Tailscale peer auto-detection (using `packages/tailscale/src/tailscale.ts` + `FARM_HUB` env fallback) with zero-token identity verification in the settings UI.
+
+---
+
+## 3. HTTP, SSE & WebSocket API Contract
+
+### 3.1 Authentication & Status Codes
+- **Auth methods:**
+  - Tailscale WhoIs (zero-token when hub is reached over tailnet / `tailscale serve` PROXY v2).
+  - Hub Bearer token (`Authorization: Bearer <token>`).
+  - Scoped single-lease handover token (`POST /v1/leases/{id}/handover`) for untrusted workers/sub-agents.
+- **HTTP semantics:**
+  - `401 Unauthorized` — missing or invalid credentials.
+  - `403 Forbidden` — authenticated caller is not allowed or does not own the lease.
+  - `404 Not Found` / `410 Gone` — lease does not exist or has already ended (keep-alive loop treats both as lease ended and prunes the session).
+  - Structured error body: `{ "error": "<human message>", "code": "<MACHINE_CODE>", "hint": "<optional>" }` (keeps top-level `"error"` string for backwards compatibility).
+
+### 3.2 Discovery & Live Events
+| Operation | Endpoint | Notes |
+|---|---|---|
+| Caller whoami | `GET /v1/whoami` | Returns `WhoAmI`: `{ principal, kind, display_name, node, ip, admin, limits: { max_leases, default_minutes, max_minutes } }` |
+| Scoped identity | `GET /v1/identity` | Returns `IdentityView`: `{ name, role, principal, display_name, admin, limits: { max_leases, default_minutes, max_minutes } }` |
+| Concrete devices | `GET /v1/devices` | Returns `DeviceView[]` with `driver` (`android-usb \| android-emulator \| ios-physical \| ios-simulator \| vphone`), `capabilities` (`{ adb, agent_device, stream, mjpeg, screenshot }`), `online`, `disabled`, `state`, and active lease fields |
+| Virtual catalog | `GET /v1/catalog` | Returns available virtual simulator/emulator models, OS runtimes, device classes, and agents (`SimlockDeviceHost`-compatible shape) |
+| Hub & agent status | `GET /v1/status` | Returns `version`, `agents[]` (with `agent_device_version`), `queue`, optional `victorialogs` |
+| Queue explainability | `GET /v1/queue` | Returns queued lease requests and per-agent refusal/wait reasons |
+| Real-time updates | `GET /v1/events` | `text/event-stream` (SSE) with 15s keep-alive and monotonic `id`; JSON events: `device_changed`, `lease_changed`, `agent_changed`, `queue_changed`, `audit_added`, plus `lagged`. Reconnect triggers a full active-state resync (no server-side `Last-Event-ID` replay) |
+
+`FarmDeviceHost` subscribes to `GET /v1/events` to push instant `DeviceService` PubSub updates and immediately prune closed/expired leases (`endsDevices: true`), falling back to 15s polling on transient disconnect.
+
+### 3.3 Lease Lifecycle & Screenshots
+| Operation | Endpoint | Details |
+|---|---|---|
+| Acquire / Boot | `POST /v1/leases` | Body: `{ device?, platform?, kind?, class?, model?, os?, min_os?, mode?, except?, baseline?, sticky, ephemeral?, agent_device: true, minutes, wait?, purpose: "onicode:<threadId>", requester: "onicode:<sessionId>", run_id?, lease_id? }`. Supports `Idempotency-Key` header. Dropping the HTTP connection mid-prepare cleanly cancels and releases the lease on the hub. |
+| Keep-alive | `POST /v1/leases/{id}/renew` | Called every 2 minutes by a `FiberMap` up to `maxLeaseMinutes`. Stop and prune on `404`/`410`. |
+| Release / Shutdown | `DELETE /v1/leases/{id}?stop=<bool>` | Set `stop=true` for ephemeral virtual devices or explicit power-off; `stop=false` preserves sticky warm state. |
+| Bulk run cleanup | `DELETE /v1/leases?run=<run_id>` | Releases all active leases and cancels queued requests for a CI/eval run. |
+| Scoped handover | `POST /v1/leases/{id}/handover` | Returns `{ lease_id, token, expires_at, agent_device_url, stream_url, mjpeg_url, input_ws_url }` scoped strictly to one lease. |
+| Screenshot | `GET /v1/leases/{id}/screenshot?format=png` | Accepts hub auth OR lease/handover token. Always returns `image/png` (validates cleanly with Onicode's `extractPng(bytes)`), including real iPhones via their active `agent-device` proxy. |
+
+---
+
+## 4. Driving Devices via `agent-device` (Code Mode & MCP)
+
+`devicefarm` supports **both** modes seamlessly:
+
+1. **Per-Lease Endpoint (Preferred for `FarmDeviceHost`):**
+   - `POST /v1/leases` with `agent_device: true` returns `access.agent_device_url` (with proper `https://` scheme and omitted standard `:443`/`:80` port) and `access.agent_device_token`.
+   - `FarmDeviceHost.agentEndpoint(deviceId)` returns `{ baseUrl: access.agent_device_url, token: access.agent_device_token, agentDeviceId: null }`.
+   - When `agentDeviceId === null`, Onicode's `AgentDeviceClients.ts` and `AgentDeviceShim.ts` omit client-side targeting and let the hub pin every RPC (`POST /rpc` and `POST /rpc/checked`, accepting both `agent_device.command` and `agent-device.command`, up to 64 MiB body) to the leased device.
+   - `POST /upload/preflight` responses are rewritten by the hub so `upload.url` points to `{public_hub_url}/v1/leases/{id}/agent-device/upload/direct/{uploadId}`, allowing remote `agent-device install` of local `.apk`/`.ipa` artifacts.
+2. **Unified `/v1/agent-device` Front (Drop-In Compatibility with `SimlockDeviceHost` & `agent-device open`):**
+   - `ANY /v1/agent-device/{*rest}` accepts `agent_device.lease.allocate`, `heartbeat`, `release`, and `command`, translating them into hub leases automatically.
+   - Allows existing `agent-device connect proxy --daemon-base-url <hub>/v1/agent-device` workflows and `scripts/mobile-behavior/pool.ts` to run unmodified against `farm`.
+
+---
+
+## 5. Live Screen Streaming & Interactive Input (`DeviceHubProxy`)
+
+`devicefarm` implements the exact `serve-sim` wire protocol already decoded by Onicode's `AvccDemuxer` and `DeviceStreamClient` (`packages/client-runtime/src/device/stream.ts`), requiring **zero client-side decoder changes**:
+
+| Onicode `DeviceHubProxy` Path | `FarmDeviceHost.upstream()` Target | Wire Protocol |
+|---|---|---|
+| `GET /vendor/serve-sim/helper/<id>/stream.avcc` | `GET {hubUrl}/v1/leases/{leaseId}/stream` | Framed AVCC: `[u32 BE len][u8 tag]` (`1` = `avcC`, `2` = keyframe, `3` = delta, `4` = seed JPEG, `7` = end JSON `{"reason":...}`) |
+| `GET /vendor/serve-sim/helper/<id>/stream.mjpeg` | `GET {hubUrl}/v1/leases/{leaseId}/stream.mjpeg` | `multipart/x-mixed-replace; boundary=frame` (universal fallback when AVCC is unavailable or on iOS WebView mobile) |
+| `WS /vendor/serve-sim/helper/ws?device=<id>` | `WS {hubUrl}/v1/leases/{leaseId}/input` | Binary tagged JSON: server `0x83` admitted, `0x82` `ScreenConfig { width, height, orientation, inputUnavailable? }`; client `0x03` touch, `0x04` button, `0x06` HID key, `0x07` orientation; WS close `4001` on lease end |
+
+Auth headers on `upstream()` forward the lease's `Authorization: Bearer <handover_or_lease_token>` (or hub Bearer token / Tailscale identity). Both Desktop (`DeviceWorkspace.tsx`, `ThreadPreviewMiniPlayer.tsx`) and Mobile (`threadDevicePreviews.ts`) set `serveSimOnly={host?.kind === "farm" || host?.kind === "simlock"}` and inspect `device.capabilities.stream` / `mjpeg` to pick AVCC or MJPEG automatically.
+
+---
+
+## 6. Desktop & Mobile UI Wiring Checklist (Follow-up in `aislopware/onicode`)
+
+1. **`DeviceSourcesSettings.tsx` + `FarmDeviceHostEditor.tsx`:**
+   - Add **Add source -> Device Farm** flow with Tailscale peer discovery, optional `SecretSourceInput` token (not required when Tailscale WhoIs succeeds), live `device.farmIdentity` verification showing effective `limits`, and sticky vs ephemeral toggle.
+2. **`DeviceWorkspace.tsx` & `DeviceControlsRail.tsx`:**
+   - Disable host-shell `run()` drawer controls (`code: 127`) for remote farm hosts.
+   - Label shutdown action **"Return device to farm"** (with optional stop toggle for virtual devices).
+   - Enable the Screenshot toolbar button (using `GET /v1/leases/{id}/screenshot?format=png`).
+   - Display queue wait explanations from `GET /v1/queue` when a boot/lease is waiting for capacity.
+3. **Deprecation of `SimlockDeviceHost`:**
+   - Because `farm` exposes `/v1/identity`, `/v1/catalog`, `/v1/status`, unified `/v1/agent-device`, `/v1/leases/{id}/renew`, `/v1/leases/{id}/stream`, and `/v1/leases/{id}/input`, existing `simlockDeviceHosts` entries can point at a `farm` hub immediately during migration and transition cleanly to `farmDeviceHosts`.

@@ -1,0 +1,9 @@
+{
+  "type": "open_stream",
+  "stream_id": "st-1",
+  "device_id": "ios-sim-1111",
+  "kind": {
+    "kind": "video",
+    "lease_id": "lease-1"
+  }
+}

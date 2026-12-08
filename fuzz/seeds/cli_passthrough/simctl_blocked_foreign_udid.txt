@@ -1,0 +1,3 @@
+terminate
+AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE
+com.example.app

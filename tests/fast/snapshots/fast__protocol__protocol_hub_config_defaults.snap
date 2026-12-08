@@ -1,0 +1,27 @@
+---
+source: tests/fast/protocol.rs
+expression: cfg
+---
+HubConfig {
+    listen: "0.0.0.0:8780",
+    db: "/var/lib/farm/farm.db",
+    adb_port_base: 15001,
+    tailscale_socket: "/var/run/tailscale/tailscaled.sock",
+    public_url: None,
+    admins: [],
+    allow_users: [],
+    allow_tags: [],
+    default_minutes: 60,
+    max_minutes_user: 480,
+    max_minutes_ci: 180,
+    max_leases_user: 2,
+    max_leases_ci: 10,
+    sticky_days: 14,
+    expire_every_secs: 10,
+    agents: [],
+    tokens: [],
+    proxy_listen: None,
+    tailnet_only: false,
+    victorialogs: None,
+    releases: None,
+}

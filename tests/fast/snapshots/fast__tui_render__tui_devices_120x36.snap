@@ -1,0 +1,40 @@
+---
+source: tests/fast/tui_render.rs
+expression: "buffer_to_text(&render_buffer(&state, 120, 36))"
+---
+ farm  [1] Overview [2] Devices (3) [3] Leases (1) [4] Usage [5] Audit          Q:1 ● LIVE Alice Example [Admin] v0.2.0
+ Search: press / to filter…  │ Platform:All State:All Sort:Status↑
+╭ Devices (3) ───────────────────────────────────────────────────────────────────╮╭ Inspector ─────────────────────────╮
+│  Device                       OS             Status        Held By             ││● Test Pixel 9                      │
+│▸ ● Test Pixel 9               Android 15     [In use]      alice@example.com (i││[In use]  Android 15 · real         │
+│  ◆ iPhone 16                  iOS 18.5       [Free]        –                   ││                                    │
+│  ◆ Lab iPhone                 iOS 18.4       [Unavailable] not paired          ││ID        android-TESTANDROID01     │
+│                                                                                ││Serial    TESTANDROID01             │
+│                                                                                ││Model     Pixel 9                   │
+│                                                                                ││Driver    usb                       │
+│                                                                                ││Agent     agent-1                   │
+│                                                                                ││Caps      adb · agent-device · avcc │
+│                                                                                ││· mjpeg · shot                      │
+│                                                                                ││ADB port  15001                     │
+│                                                                                ││Tags      usb                       │
+│                                                                                ││                                    │
+│                                                                                ││Active Lease                        │
+│                                                                                ││Holder    alice@example.com         │
+│                                                                                ││Expires   in 20m                    │
+│                                                                                ││Purpose   smoke test                │
+│                                                                                ││Lease ID  lease0000001              │
+│                                                                                ││                                    │
+│                                                                                ││[Enter] Detail  [l] Lease  [e] Renew│
+│                                                                                ││[x] Release  [y] Access  [S] Shot   │
+│                                                                                ││[d] Disable                         │
+│                                                                                ││                                    │
+│                                                                                ││                                    │
+│                                                                                ││                                    │
+│                                                                                ││                                    │
+│                                                                                ││                                    │
+│                                                                                ││                                    │
+│                                                                                ││                                    │
+│                                                                                ││                                    │
+╰────────────────────────────────────────────────────────────────────────────────╯╰────────────────────────────────────╯
+ 3 devices · 1 Android · 2 iOS · 1 virtual
+Enter detail  / search  p/A/f filter  s/o sort  l lease  e/x renew/rel  S shot  d admin  ? help

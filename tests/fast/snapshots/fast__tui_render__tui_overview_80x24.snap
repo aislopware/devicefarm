@@ -1,0 +1,28 @@
+---
+source: tests/fast/tui_render.rs
+expression: "buffer_to_text(&render_buffer(&state, 80, 24))"
+---
+ farm  [1] Overview [2] Devices (3) [3] Q:1 ● LIVE Alice Example [Admin] v0.2.0
+ 3 devices on 2 agents  · 1 queued
+╭ In Use ─────────────────╮╭ Free Now ──────────────╮╭ Needs a Look ───────────╮
+│1 / 3                    ││1                       ││1                        │
+│████████                 ││████████                ││████████                 │
+│alice@example.com        ││0 Android · 1 iOS       ││Lab iPhone: Unavailable  │
+╰─────────────────────────╯╰────────────────────────╯╰─────────────────────────╯
+╭ Leases (24h) ───────────╮╭ Device Time (24h) ─────╮╭ Agents Online ──────────╮
+│2                        ││5.0 h                   ││2 / 2                    │
+│                     █ █ ││█▆▅▄                    ││████████████ ████████████│
+│2 holders                ││Busiest: Test Pixel 9   ││Q:1 · local audit        │
+╰─────────────────────────╯╰────────────────────────╯╰─────────────────────────╯
+╭ Recent Leases (24h · 2) ─────────────────────────────────────────────────────╮
+│▸ ● Test Pixel 9 alice@example… [Active] 10m ago · 10m                        │
+│  ◆ iPhone 16 bob@example.c… [Released] 2h ago · 30m                          │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+╰──────────────────────────────────────────────────────────────────────────────╯
+╭ Agents (2) ──────────────────────────────────────────────────────────────────╮
+│▸ ● agent-1  lab-host-1.example.com · 1 dev · ad 0.14.0                       │
+│  ● agent-2  lab-host-2.example.com · 2 dev · ad 0.14.0                       │
+╰──────────────────────────────────────────────────────────────────────────────╯
+Tab pane  Enter open  p platform  A agent  n lease  r refresh  Ctrl+K palette  ?

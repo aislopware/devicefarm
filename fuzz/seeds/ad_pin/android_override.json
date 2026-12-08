@@ -1,0 +1,12 @@
+{
+  "jsonrpc": "2.0",
+  "id": 2,
+  "method": "agent_device.command",
+  "params": {
+    "command": "open",
+    "flags": {
+      "serial": "FOREIGN",
+      "androidDeviceAllowlist": "*"
+    }
+  }
+}

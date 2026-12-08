@@ -1,0 +1,5 @@
+List of devices attached
+TESTANDROID01	device
+TESTANDROID02	unauthorized
+emulator-5586	device
+192.0.2.50:5555	device

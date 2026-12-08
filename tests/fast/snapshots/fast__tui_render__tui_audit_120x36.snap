@@ -1,0 +1,40 @@
+---
+source: tests/fast/tui_render.rs
+expression: "buffer_to_text(&render_buffer(&state, 120, 36))"
+---
+ farm  [1] Overview [2] Devices (3) [3] Leases (1) [4] Usage [5] Audit          Q:1 ● LIVE Alice Example [Admin] v0.2.0
+ Search: who, device, detail, lease id…  │ Action: All actions  │ Hub local log
+╭ Audit Log (3) ───────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│  Time           Action               Who              Device               Detail                           Lease    │
+│▸ Jun 15 15:04   [adb.denied]         bob@example.com  ● Test Pixel 9       lease belongs to alice@example.c lease00… │
+│  Jun 15 14:56   [lease.create]       alice@example.c… ● Test Pixel 9       30m · sticky                     lease00… │
+│  Jun 15 14:06   [agent.connect]      system           –                    agent-1 connected                –        │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+ 3 entries · 3 principals · 1 refused · back to Jun 15 14:06
+/ search  f action  i inspect  Enter device  L lease  M more  o grafana  c clear  ? help

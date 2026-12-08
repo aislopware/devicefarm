@@ -1,0 +1,7 @@
+[ro.product.manufacturer]: [ExampleCorp]
+[ro.product.model]: [Pixel 9]
+[ro.build.version.release]: [15]
+[ro.build.version.sdk]: [35]
+[ro.product.cpu.abi]: [arm64-v8a]
+[ro.build.display.id]: [AP3A.250105.002]
+[ro.build.characteristics]: [nosdcard]

@@ -1,0 +1,59 @@
+name: Supply chain
+
+# Advisories, licenses, bans, and sources of the dependency tree (deny.toml + cargo-audit).
+# Pull requests run it when dependency files change; the daily schedule catches new advisories
+# published against a lockfile nobody touched.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 5 * * *"
+  push:
+    branches: [main]
+    paths: &deps
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "deny.toml"
+      - "fuzz/Cargo.toml"
+      - ".github/workflows/supply-chain.yml"
+  pull_request:
+    branches: [main]
+    paths: *deps
+
+concurrency:
+  group: supply-chain-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_NET_RETRY: 5
+
+jobs:
+  audit:
+    name: cargo-deny & cargo-audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: supply-chain
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.22.3, cargo-audit@0.23.0
+
+      - name: cargo deny
+        run: cargo deny check
+
+      - name: cargo audit
+        run: cargo audit

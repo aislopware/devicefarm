@@ -1,0 +1,60 @@
+{
+  "result": {
+    "devices": [
+      {
+        "hardwareProperties": {
+          "udid": "00008130-0001020304050607",
+          "reality": "physical",
+          "productType": "iPhone17,3",
+          "marketingName": "iPhone 16"
+        },
+        "deviceProperties": {
+          "name": "Lab iPhone 16",
+          "osVersionNumber": "18.5",
+          "bootState": "booted",
+          "developerModeStatus": "enabled"
+        },
+        "connectionProperties": {
+          "pairingState": "paired",
+          "transportType": "wired"
+        }
+      },
+      {
+        "hardwareProperties": {
+          "udid": "00008130-0009080706050403",
+          "reality": "physical",
+          "productType": "iPad14,5",
+          "marketingName": "iPad Pro"
+        },
+        "deviceProperties": {
+          "name": "Unpaired iPad",
+          "osVersionNumber": "18.2",
+          "bootState": "booted",
+          "developerModeStatus": "disabled"
+        },
+        "connectionProperties": {
+          "pairingState": "unpaired",
+          "transportType": "wired"
+        }
+      },
+      {
+        "hardwareProperties": {
+          "udid": "00000000-0000-4000-8000-000000000099",
+          "reality": "virtual",
+          "productType": "iPhone16,1",
+          "marketingName": "vphone"
+        },
+        "deviceProperties": {
+          "name": "vphone-1",
+          "osVersionNumber": "18.4",
+          "bootState": "booted",
+          "developerModeStatus": "enabled"
+        },
+        "connectionProperties": {
+          "pairingState": "paired",
+          "transportType": "localNetwork"
+        }
+      }
+    ]
+  }
+}

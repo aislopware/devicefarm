@@ -1,0 +1,17 @@
+# A hung test fails instead of stalling the run (the network tests finish in well under a second).
+[profile.default]
+slow-timeout = { period = "10s", terminate-after = 3 }
+
+[profile.ci]
+slow-timeout = { period = "10s", terminate-after = 3 }
+retries = 0
+fail-fast = false
+
+[profile.ci.junit]
+path = "junit.xml"
+
+[profile.mutants]
+# Fail fast on the first caught mutant and kill infinite-loop mutants quickly.
+slow-timeout = { period = "5s", terminate-after = 2 }
+fail-fast = true
+status-level = "fail"

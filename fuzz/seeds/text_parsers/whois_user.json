@@ -1,0 +1,13 @@
+{
+  "Node": {
+    "ID": 1001,
+    "Name": "dev-laptop.example.ts.net.",
+    "Addresses": [
+      "100.64.0.10/32"
+    ]
+  },
+  "UserProfile": {
+    "LoginName": "alice@example.com",
+    "DisplayName": "Alice Example"
+  }
+}

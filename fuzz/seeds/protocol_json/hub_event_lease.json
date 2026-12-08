@@ -1,0 +1,6 @@
+{
+  "type": "lease_changed",
+  "lease_id": "lease-1",
+  "device_id": "android-emu-pixel9",
+  "action": "acquired"
+}

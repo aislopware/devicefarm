@@ -1,0 +1,752 @@
+//! Zero-socket Axum `tower::ServiceExt::oneshot` API tests covering all P0/P1 Onicode,
+//! Simlock, auth, SSE, catalog, queue, handover, unified `/v1/agent-device`, run-release,
+//! tombstone, idempotency, and release script endpoints.
+
+use std::sync::Arc;
+
+use axum::http::{Method, StatusCode, header};
+use serde_json::json;
+use tower::ServiceExt as _;
+
+use farm::hub::api;
+use farm::proto::{CatalogTemplate, DeviceCapabilities, DeviceState, DriverKind, Platform};
+
+use crate::common::{
+    ADMIN_TOKEN, BASE_TS, CI_TOKEN, USER_TOKEN, android_device, body_json, body_text, in_memory_hub, ios_sim_device,
+    loopback_peer, make_json_req, make_req, public_peer, register_fake_agent, spawn_auto_ready_agent, test_hub_config,
+};
+
+fn with_bearer(mut req: axum::http::Request<axum::body::Body>, tok: &str) -> axum::http::Request<axum::body::Body> {
+    req.headers_mut()
+        .insert(header::AUTHORIZATION, format!("Bearer {tok}").parse().unwrap());
+    req
+}
+
+#[tokio::test]
+async fn healthz_not_found_and_install_script() {
+    let (hub, _) = in_memory_hub(test_hub_config(":memory:".into()), BASE_TS).await;
+    let app = api::router(hub);
+
+    let r = app
+        .clone()
+        .oneshot(make_req(Method::GET, "/healthz", loopback_peer(), false))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(body_text(r).await, "ok");
+
+    // No Web UI SPA fallback: unknown paths return structured JSON 404.
+    let r404 = app
+        .clone()
+        .oneshot(make_req(Method::GET, "/no-such-page", loopback_peer(), false))
+        .await
+        .unwrap();
+    assert_eq!(r404.status(), StatusCode::NOT_FOUND);
+    let body = body_json(r404).await;
+    assert_eq!(body["code"], "NOT_FOUND");
+
+    // /install.sh uses HTTPS when proxied and ignores host injection.
+    let mut req = make_req(Method::GET, "/install.sh", loopback_peer(), true);
+    req.headers_mut()
+        .insert(header::HOST, "farm.example.com".parse().unwrap());
+    let rsh = app.oneshot(req).await.unwrap();
+    assert_eq!(rsh.status(), StatusCode::OK);
+    let script = body_text(rsh).await;
+    assert!(script.contains("https://farm.example.com"));
+}
+
+#[tokio::test]
+async fn public_base_url_scheme_and_default_port_rules() {
+    // 1. ViaProxy(true) -> https:// with :443 omitted.
+    let (hub, _) = in_memory_hub(test_hub_config(":memory:".into()), BASE_TS).await;
+    let rx = register_fake_agent(
+        &hub,
+        "agent-1",
+        vec![android_device("URL01", "Pixel 9", "15")],
+        Vec::new(),
+        DeviceCapabilities {
+            adb: true,
+            agent_device: true,
+            stream: true,
+            mjpeg: true,
+            screenshot: true,
+        },
+    )
+    .await;
+    let _agent = spawn_auto_ready_agent(hub.clone(), rx, None);
+    let app = api::router(hub.clone());
+
+    let mut req = make_json_req(
+        Method::POST,
+        "/v1/leases",
+        loopback_peer(),
+        true,
+        &json!({ "platform": "android", "agent_device": true }),
+    );
+    req.headers_mut()
+        .insert("x-forwarded-host", "farm.example.com:443".parse().unwrap());
+    req.headers_mut().insert("x-forwarded-proto", "https".parse().unwrap());
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = body_json(resp).await;
+    let ad_url = v["access"]["agent_device_url"].as_str().unwrap();
+    assert!(
+        ad_url.starts_with("https://farm.example.com/v1/leases/"),
+        "got {ad_url}"
+    );
+    assert!(!ad_url.contains(":443"));
+    assert!(
+        v["access"]["input_ws_url"]
+            .as_str()
+            .unwrap()
+            .starts_with("wss://farm.example.com/")
+    );
+
+    // 2. Explicit hub.cfg.public_url overrides request headers.
+    let mut cfg2 = test_hub_config(":memory:".into());
+    cfg2.public_url = Some("https://override.example.com/".into());
+    let (hub2, _) = in_memory_hub(cfg2, BASE_TS).await;
+    let rx2 = register_fake_agent(
+        &hub2,
+        "agent-1",
+        vec![android_device("URL02", "Pixel 9", "15")],
+        Vec::new(),
+        DeviceCapabilities::default(),
+    )
+    .await;
+    let _agent2 = spawn_auto_ready_agent(hub2.clone(), rx2, None);
+    let app2 = api::router(hub2);
+    let mut req2 = make_json_req(
+        Method::POST,
+        "/v1/leases",
+        loopback_peer(),
+        false,
+        &json!({ "platform": "android", "agent_device": true }),
+    );
+    req2.headers_mut()
+        .insert(header::HOST, "127.0.0.1:8780".parse().unwrap());
+    let resp2 = app2.oneshot(req2).await.unwrap();
+    assert_eq!(resp2.status(), StatusCode::OK);
+    let v2 = body_json(resp2).await;
+    assert!(
+        v2["access"]["agent_device_url"]
+            .as_str()
+            .unwrap()
+            .starts_with("https://override.example.com/v1/leases/")
+    );
+}
+
+#[tokio::test]
+async fn auth_401_vs_403_tailnet_gate_and_identity_endpoint() {
+    let mut cfg = test_hub_config(":memory:".into());
+    cfg.tailnet_only = true;
+    let (hub, _) = in_memory_hub(cfg, BASE_TS).await;
+    let app = api::router(hub);
+
+    // Public peer blocked by tailnet_gate -> 403 TAILNET_ONLY.
+    let blocked = app
+        .clone()
+        .oneshot(make_req(Method::GET, "/v1/whoami", public_peer(), false))
+        .await
+        .unwrap();
+    assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
+    assert_eq!(body_json(blocked).await["code"], "TAILNET_ONLY");
+
+    // Unknown bearer token -> 401 UNAUTHORIZED.
+    let bad_tok = app
+        .clone()
+        .oneshot(with_bearer(
+            make_req(Method::GET, "/v1/identity", loopback_peer(), false),
+            "totally-wrong-token",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(bad_tok.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(body_json(bad_tok).await["code"], "UNAUTHORIZED");
+
+    // Valid non-admin token -> /v1/identity shows custom role & overrides, admin disable returns 403 ADMIN_ONLY.
+    let id_resp = app
+        .clone()
+        .oneshot(with_bearer(
+            make_req(Method::GET, "/v1/identity", loopback_peer(), false),
+            USER_TOKEN,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(id_resp.status(), StatusCode::OK);
+    let id_json = body_json(id_resp).await;
+    assert_eq!(id_json["name"], "token:user");
+    assert_eq!(id_json["role"], "agent");
+    assert_eq!(id_json["admin"], false);
+    assert_eq!(id_json["limits"]["max_leases"], 2);
+    assert_eq!(id_json["limits"]["max_minutes"], 60);
+
+    let dis_resp = app
+        .oneshot(with_bearer(
+            make_req(Method::POST, "/v1/devices/dev-1/disable", loopback_peer(), false),
+            USER_TOKEN,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(dis_resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(body_json(dis_resp).await["code"], "ADMIN_ONLY");
+}
+
+#[tokio::test]
+async fn catalog_queue_refusal_reasons_and_sse_headers() {
+    let (hub, _) = in_memory_hub(test_hub_config(":memory:".into()), BASE_TS).await;
+    let tpl = CatalogTemplate {
+        id: "ios-sim:iPhone-16:iOS-18-5".into(),
+        platform: Platform::Ios,
+        driver: DriverKind::IosSimulator,
+        model: "iPhone 16".into(),
+        class: Some("phone".into()),
+        os_version: "18.5".into(),
+        image_tag: None,
+        agents: vec!["agent-1".into()],
+    };
+    let rx = register_fake_agent(
+        &hub,
+        "agent-1",
+        vec![ios_sim_device(
+            "11111111-1111-4111-8111-111111111111",
+            "iPhone 16",
+            "18.5",
+            DeviceState::Ready,
+        )],
+        vec![tpl],
+        DeviceCapabilities::default(),
+    )
+    .await;
+    let _agent = spawn_auto_ready_agent(hub.clone(), rx, None);
+    let app = api::router(hub.clone());
+
+    // 1. /v1/catalog exposes templates & platforms.
+    let cat = app
+        .clone()
+        .oneshot(make_req(Method::GET, "/v1/catalog", loopback_peer(), false))
+        .await
+        .unwrap();
+    assert_eq!(cat.status(), StatusCode::OK);
+    let cat_json = body_json(cat).await;
+    assert_eq!(cat_json["templates"].as_array().unwrap().len(), 1);
+    assert_eq!(cat_json["platforms"][0]["platform"], "ios");
+
+    // 2. Lease the only device, queue a second caller, then inspect /v1/queue refusal reasons.
+    let first = app
+        .clone()
+        .oneshot(with_bearer(
+            make_json_req(
+                Method::POST,
+                "/v1/leases",
+                loopback_peer(),
+                false,
+                &json!({ "platform": "ios" }),
+            ),
+            ADMIN_TOKEN,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(first.status(), StatusCode::OK);
+
+    // Spawn a queued waiter directly on hub.allocate so we can inspect /v1/queue.
+    let hub_q = hub.clone();
+    let waiter_task = tokio::spawn(async move {
+        let p = crate::common::test_principal("token:ci", farm::hub::identity::Kind::Token, false);
+        let _ = hub_q
+            .allocate(
+                &p,
+                farm::proto::LeaseRequest {
+                    platform: Some("ios".into()),
+                    wait: Some(30),
+                    run_id: Some("ci-q-1".into()),
+                    ..Default::default()
+                },
+            )
+            .await;
+    });
+    for _ in 0..16 {
+        if hub.queue_len().await == 1 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    let q_resp = app
+        .clone()
+        .oneshot(make_req(Method::GET, "/v1/queue", loopback_peer(), false))
+        .await
+        .unwrap();
+    assert_eq!(q_resp.status(), StatusCode::OK);
+    let q_json = body_json(q_resp).await;
+    assert_eq!(q_json["waiting"].as_array().unwrap().len(), 1);
+    let reasons = q_json["waiting"][0]["reasons"].as_array().unwrap();
+    assert!(
+        reasons
+            .iter()
+            .any(|r| r.as_str().unwrap().contains("leased by token:admin")),
+        "expected refusal explanation, got {reasons:?}"
+    );
+    waiter_task.abort();
+
+    // 3. /v1/events returns 200 text/event-stream.
+    let ev_resp = app
+        .oneshot(make_req(Method::GET, "/v1/events", loopback_peer(), false))
+        .await
+        .unwrap();
+    assert_eq!(ev_resp.status(), StatusCode::OK);
+    assert!(
+        ev_resp.headers()[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .contains("text/event-stream")
+    );
+}
+
+#[tokio::test]
+async fn handover_token_allow_and_deny_matrix() {
+    let (hub, _) = in_memory_hub(test_hub_config(":memory:".into()), BASE_TS).await;
+    let rx = register_fake_agent(
+        &hub,
+        "agent-1",
+        vec![
+            android_device("HO01", "Pixel 9", "15"),
+            android_device("HO02", "Pixel 8", "14"),
+        ],
+        Vec::new(),
+        DeviceCapabilities::default(),
+    )
+    .await;
+    let _agent = spawn_auto_ready_agent(hub.clone(), rx, None);
+    let app = api::router(hub);
+
+    // Admin creates two leases.
+    let l1 = body_json(
+        app.clone()
+            .oneshot(with_bearer(
+                make_json_req(
+                    Method::POST,
+                    "/v1/leases",
+                    loopback_peer(),
+                    false,
+                    &json!({ "device": "android-HO01", "agent_device": true }),
+                ),
+                ADMIN_TOKEN,
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let l2 = body_json(
+        app.clone()
+            .oneshot(with_bearer(
+                make_json_req(
+                    Method::POST,
+                    "/v1/leases",
+                    loopback_peer(),
+                    false,
+                    &json!({ "device": "android-HO02" }),
+                ),
+                ADMIN_TOKEN,
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let l1_id = l1["id"].as_str().unwrap().to_string();
+    let l2_id = l2["id"].as_str().unwrap().to_string();
+
+    // Mint handover token for lease 1.
+    let ho_resp = app
+        .clone()
+        .oneshot(with_bearer(
+            make_json_req(
+                Method::POST,
+                &format!("/v1/leases/{l1_id}/handover"),
+                loopback_peer(),
+                false,
+                &json!({ "minutes": 15 }),
+            ),
+            ADMIN_TOKEN,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(ho_resp.status(), StatusCode::OK);
+    let ho = body_json(ho_resp).await;
+    let ho_tok = ho["token"].as_str().unwrap().to_string();
+
+    // Allowed: identity (role=handover, max_leases=0), get own lease, renew own lease.
+    let id = body_json(
+        app.clone()
+            .oneshot(with_bearer(
+                make_req(Method::GET, "/v1/identity", loopback_peer(), false),
+                &ho_tok,
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(id["role"], "handover");
+    assert_eq!(id["limits"]["max_leases"], 0);
+
+    let get_own = app
+        .clone()
+        .oneshot(with_bearer(
+            make_req(Method::GET, &format!("/v1/leases/{l1_id}"), loopback_peer(), false),
+            &ho_tok,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(get_own.status(), StatusCode::OK);
+
+    let renew_own = app
+        .clone()
+        .oneshot(with_bearer(
+            make_json_req(
+                Method::POST,
+                &format!("/v1/leases/{l1_id}/renew"),
+                loopback_peer(),
+                false,
+                &json!({ "minutes": 10 }),
+            ),
+            &ho_tok,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(renew_own.status(), StatusCode::OK);
+
+    // Denied (403 HANDOVER_RESTRICTED): fleet endpoints, other lease, re-handover, create lease.
+    for (method, path) in [
+        (Method::GET, "/v1/devices".to_string()),
+        (Method::GET, "/v1/status".to_string()),
+        (Method::GET, "/v1/catalog".to_string()),
+        (Method::GET, "/v1/queue".to_string()),
+        (Method::GET, "/v1/events".to_string()),
+        (Method::GET, "/v1/audit".to_string()),
+        (Method::GET, "/v1/leases".to_string()),
+        (Method::GET, format!("/v1/leases/{l2_id}")),
+        (Method::POST, format!("/v1/leases/{l1_id}/handover")),
+        (Method::GET, "/v1/agent-device/health".to_string()),
+    ] {
+        let r = app
+            .clone()
+            .oneshot(with_bearer(make_req(method, &path, loopback_peer(), false), &ho_tok))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN, "expected 403 on {path}");
+        assert_eq!(body_json(r).await["code"], "HANDOVER_RESTRICTED");
+    }
+
+    // Allowed: release own lease, after which handover token is invalidated!
+    let rel = app
+        .clone()
+        .oneshot(with_bearer(
+            make_req(Method::DELETE, &format!("/v1/leases/{l1_id}"), loopback_peer(), false),
+            &ho_tok,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rel.status(), StatusCode::OK);
+
+    let after = app
+        .oneshot(with_bearer(
+            make_req(Method::GET, &format!("/v1/leases/{l1_id}"), loopback_peer(), false),
+            &ho_tok,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(after.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn unified_agent_device_health_and_lease_rpc_lifecycle() {
+    let (hub, _) = in_memory_hub(test_hub_config(":memory:".into()), BASE_TS).await;
+    let rx = register_fake_agent(
+        &hub,
+        "agent-1",
+        vec![android_device("UNI01", "Pixel 9", "15")],
+        Vec::new(),
+        DeviceCapabilities::default(),
+    )
+    .await;
+    let _agent = spawn_auto_ready_agent(hub.clone(), rx, None);
+    let app = api::router(hub);
+
+    // 1. Health endpoint advertises rpcProtocolVersion: 3 + checked-rpc.
+    let h = app
+        .clone()
+        .oneshot(with_bearer(
+            make_req(Method::GET, "/v1/agent-device/health", loopback_peer(), false),
+            CI_TOKEN,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(h.status(), StatusCode::OK);
+    let hj = body_json(h).await;
+    assert_eq!(hj["ok"], true);
+    assert_eq!(hj["rpcProtocolVersion"], 3);
+
+    // 2. Allocate via /v1/agent-device/rpc/checked (hyphen alias!).
+    let alloc = body_json(
+        app.clone()
+            .oneshot(with_bearer(
+                make_json_req(
+                    Method::POST,
+                    "/v1/agent-device/rpc/checked",
+                    loopback_peer(),
+                    false,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "agent-device.lease.allocate",
+                        "params": { "platform": "android", "session": "sess-1" }
+                    }),
+                ),
+                CI_TOKEN,
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let lease_id = alloc["result"]["leaseId"].as_str().unwrap().to_string();
+    assert_ne!(lease_id, "");
+
+    // 3. Heartbeat bound by session.
+    let hb = body_json(
+        app.clone()
+            .oneshot(with_bearer(
+                make_json_req(
+                    Method::POST,
+                    "/v1/agent-device/rpc",
+                    loopback_peer(),
+                    false,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "agent_device.lease.heartbeat",
+                        "params": { "session": "sess-1", "minutes": 45 }
+                    }),
+                ),
+                CI_TOKEN,
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(hb["result"]["ok"], true);
+    assert_eq!(hb["result"]["leaseId"], lease_id);
+
+    // 4. Unknown method returns JSON-RPC -32601.
+    let unk = body_json(
+        app.clone()
+            .oneshot(with_bearer(
+                make_json_req(
+                    Method::POST,
+                    "/v1/agent-device/rpc",
+                    loopback_peer(),
+                    false,
+                    &json!({ "jsonrpc": "2.0", "id": 3, "method": "agent_device.bogus", "params": {} }),
+                ),
+                CI_TOKEN,
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(unk["error"]["code"], -32601);
+
+    // 5. Release via JSON-RPC.
+    let rel = body_json(
+        app.clone()
+            .oneshot(with_bearer(
+                make_json_req(
+                    Method::POST,
+                    "/v1/agent-device/rpc",
+                    loopback_peer(),
+                    false,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 4,
+                        "method": "agent-device.lease.release",
+                        "params": { "session": "sess-1" }
+                    }),
+                ),
+                CI_TOKEN,
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(rel["result"]["ok"], true);
+
+    // 6. Calling command after release returns -32001 (no active lease).
+    let no_lease = body_json(
+        app.oneshot(with_bearer(
+            make_json_req(
+                Method::POST,
+                "/v1/agent-device/rpc",
+                loopback_peer(),
+                false,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "agent_device.command",
+                    "params": { "command": "tap", "session": "sess-1" }
+                }),
+            ),
+            CI_TOKEN,
+        ))
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(no_lease["error"]["code"], -32001);
+}
+
+#[tokio::test]
+async fn release_by_run_tombstone_and_idempotency_key() {
+    let (hub, _clock) = in_memory_hub(test_hub_config(":memory:".into()), BASE_TS).await;
+    let rx = register_fake_agent(
+        &hub,
+        "agent-1",
+        vec![
+            android_device("RUN01", "Pixel 9", "15"),
+            android_device("RUN02", "Pixel 8", "14"),
+            android_device("RUN03", "Pixel 7", "14"),
+        ],
+        Vec::new(),
+        DeviceCapabilities::default(),
+    )
+    .await;
+    let _agent = spawn_auto_ready_agent(hub.clone(), rx, None);
+    let app = api::router(Arc::clone(&hub));
+
+    // 1. Idempotency-Key returns the exact same lease on retry without allocating a second device.
+    let make_idem = || {
+        let mut r = with_bearer(
+            make_json_req(
+                Method::POST,
+                "/v1/leases",
+                loopback_peer(),
+                false,
+                &json!({ "platform": "android", "run_id": "run-alpha", "lease_id": "custom-alpha-1" }),
+            ),
+            CI_TOKEN,
+        );
+        r.headers_mut()
+            .insert("idempotency-key", "retry-key-1".parse().unwrap());
+        r
+    };
+    let a1 = body_json(app.clone().oneshot(make_idem()).await.unwrap()).await;
+    let a2 = body_json(app.clone().oneshot(make_idem()).await.unwrap()).await;
+    assert_eq!(a1["id"], "custom-alpha-1");
+    assert_eq!(a2["id"], "custom-alpha-1");
+
+    // 2. Reusing an active custom lease_id without Idempotency-Key returns 409 LEASE_ID_IN_USE.
+    let dup = app
+        .clone()
+        .oneshot(with_bearer(
+            make_json_req(
+                Method::POST,
+                "/v1/leases",
+                loopback_peer(),
+                false,
+                &json!({ "platform": "android", "lease_id": "custom-alpha-1" }),
+            ),
+            CI_TOKEN,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(dup.status(), StatusCode::CONFLICT);
+    assert_eq!(body_json(dup).await["code"], "LEASE_ID_IN_USE");
+
+    // 3. Allocate a second lease in run-alpha and one in run-beta.
+    let _ = app
+        .clone()
+        .oneshot(with_bearer(
+            make_json_req(
+                Method::POST,
+                "/v1/leases",
+                loopback_peer(),
+                false,
+                &json!({ "platform": "android", "run_id": "run-alpha" }),
+            ),
+            CI_TOKEN,
+        ))
+        .await
+        .unwrap();
+    let beta = body_json(
+        app.clone()
+            .oneshot(with_bearer(
+                make_json_req(
+                    Method::POST,
+                    "/v1/leases",
+                    loopback_peer(),
+                    false,
+                    &json!({ "platform": "android", "run_id": "run-beta" }),
+                ),
+                CI_TOKEN,
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+
+    // 4. DELETE /v1/leases without ?run= returns 400.
+    let bad_del = app
+        .clone()
+        .oneshot(with_bearer(
+            make_req(Method::DELETE, "/v1/leases", loopback_peer(), false),
+            CI_TOKEN,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(bad_del.status(), StatusCode::BAD_REQUEST);
+
+    // 5. DELETE /v1/leases?run=run-alpha releases ONLY the 2 run-alpha leases, leaving run-beta active.
+    let rel_run = app
+        .clone()
+        .oneshot(with_bearer(
+            make_req(Method::DELETE, "/v1/leases?run=run-alpha", loopback_peer(), false),
+            CI_TOKEN,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rel_run.status(), StatusCode::OK);
+    let rr = body_json(rel_run).await;
+    assert_eq!(rr["run_id"], "run-alpha");
+    assert_eq!(rr["released_leases"].as_array().unwrap().len(), 2);
+
+    let beta_check = body_json(
+        app.clone()
+            .oneshot(with_bearer(
+                make_req(
+                    Method::GET,
+                    &format!("/v1/leases/{}", beta["id"].as_str().unwrap()),
+                    loopback_peer(),
+                    false,
+                ),
+                CI_TOKEN,
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(beta_check["ended_at"].is_null());
+
+    // 6. Reusing the ended custom lease_id within 24h returns 409 LEASE_ENDED tombstone!
+    let tomb = app
+        .oneshot(with_bearer(
+            make_json_req(
+                Method::POST,
+                "/v1/leases",
+                loopback_peer(),
+                false,
+                &json!({ "platform": "android", "lease_id": "custom-alpha-1" }),
+            ),
+            CI_TOKEN,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(tomb.status(), StatusCode::CONFLICT);
+    assert_eq!(body_json(tomb).await["code"], "LEASE_ENDED");
+}

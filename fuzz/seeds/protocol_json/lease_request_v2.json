@@ -1,0 +1,21 @@
+{
+  "platform": "ios",
+  "kind": "virtual",
+  "class": "phone",
+  "model": "iPhone 16",
+  "os": ">=18.5,<20",
+  "mode": "slim",
+  "except": [
+    "store",
+    "web"
+  ],
+  "requires": [
+    "stream",
+    "screenshot"
+  ],
+  "ephemeral": true,
+  "run_id": "ci-run-42",
+  "lease_id": "custom_lease.42",
+  "requester": "session-1",
+  "minutes": 30
+}

@@ -1,0 +1,10 @@
+{
+  "id": "android-USB001",
+  "platform": "android",
+  "kind": "real",
+  "serial": "USB001",
+  "model": "Pixel 8",
+  "name": "Google Pixel 8",
+  "os_version": "14",
+  "state": "ready"
+}

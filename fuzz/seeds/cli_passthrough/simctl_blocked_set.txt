@@ -1,0 +1,4 @@
+launch
+--set
+/tmp/evil
+com.example.app

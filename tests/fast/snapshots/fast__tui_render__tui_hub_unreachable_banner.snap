@@ -1,0 +1,40 @@
+---
+source: tests/fast/tui_render.rs
+expression: err_text
+---
+ farm  [1] Overview [2] Devices (3) [3] Leases (1) [4] Usage [5] Audit         ● LIVE Alice Example [Admin] UNREACHABLE
+ Hub unreachable (https://farm.example.com) — connection refused · press r to retry
+ 3 devices on 2 agents  · 1 queued
+╭ In Use ──────────╮╭ Free Now ────────╮╭ Needs a Look ────╮╭ Leases (24h) ────╮╭ Device Time (24h)╮╭ Agents Online ───╮
+│1 / 3             ││1                 ││1                 ││2                 ││5.0 h             ││0 / 2             │
+│██████            ││██████            ││██████            ││                  ││█▆▅▄              ││                  │
+│alice@example.com ││0 Android · 1 iOS ││Lab iPhone: Unava…││2 holders         ││Busiest: Test Pix…││Waiting for hub…  │
+╰──────────────────╯╰──────────────────╯╰──────────────────╯╰──────────────────╯╰──────────────────╯╰──────────────────╯
+╭ Devices in Use (24h) ──────────────────────────────────────────────╮╭ Recent Leases (24h · 2) ───────────────────────╮
+│25%  │                                                     ┌───────┐││▸ ● Test Pixel 9 alice@example… [Active] 10m ago│
+│     │                                                     │Android│││  ◆ iPhone 16 bob@example.c… [Released] 2h ago ·│
+│     │                                                     │iOS    │││                                                │
+│     │                                                     └───────┘││                                                │
+│     │                                                              ││                                                │
+│     │                                                              ││                                                │
+│     │                                                    ⠘⡄        ││                                                │
+│     │                                                     ⢱        ││                                                │
+│     │                                                     ⠈⡆       ││                                                │
+│     │                                                      ⠸⡀      ││                                                │
+│     │                                                       ⢣      ││                                                │
+│12.5%│                                                        ⢣     ││                                                │
+│     │                                                         ⠓⠒⠒  │╰────────────────────────────────────────────────╯
+│     │                                                              │╭ Waiting Queue (1) ─────────────────────────────╮
+│     │                                                              ││▸ ci (Pixel, 45s) android-TESTANDROID01: …      │
+│     │                                                              ││                                                │
+│     │                                                              ││                                                │
+│     │                                                              ││                                                │
+│     │                                                    ⠠⡀        │╰────────────────────────────────────────────────╯
+│     │                                                     ⠈⠑⠤⠤⢄    │╭ Agents (2) ────────────────────────────────────╮
+│     │                                                          ⠑⢄  ││▸ ○ agent-1  offline · 1 dev                    │
+│     │                                                              ││  ○ agent-2  offline · 2 dev                    │
+│0%   │                                                              ││                                                │
+│     └──────────────────────────────────────────────────────────────││                                                │
+│Jun 08                           Jun 12                       Jun 15││                                                │
+╰────────────────────────────────────────────────────────────────────╯╰────────────────────────────────────────────────╯
+Tab pane  Enter open  p platform  A agent  n lease  r refresh  Ctrl+K palette  ? help  q quit

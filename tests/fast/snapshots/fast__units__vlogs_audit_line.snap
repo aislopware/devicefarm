@@ -1,0 +1,18 @@
+---
+source: tests/fast/units.rs
+expression: "vlogs::to_line(&entry, \"devicefarm\", \"farm-hub\")"
+---
+{
+  "_msg": "lease.create by alice@example.com on android-TESTANDROID01",
+  "_time": "2025-06-15T15:06:40Z",
+  "action": "lease.create",
+  "app": "devicefarm",
+  "audit_id": 7,
+  "detail": "minutes=30",
+  "device_id": "android-TESTANDROID01",
+  "host": "farm-hub",
+  "lease_id": "lease0000001",
+  "node": "workstation",
+  "principal": "alice@example.com",
+  "src_ip": "100.64.0.10"
+}

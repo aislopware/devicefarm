@@ -1,0 +1,23 @@
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "method": "agent-device.command",
+  "params": {
+    "command": "batch",
+    "flags": {
+      "platform": "macos",
+      "target": "desktop",
+      "iosSimulatorDeviceSet": "/tmp/evil",
+      "udid": "FOREIGN"
+    },
+    "steps": [
+      {
+        "command": "tap",
+        "flags": {
+          "platform": "android",
+          "serial": "OTHER"
+        }
+      }
+    ]
+  }
+}

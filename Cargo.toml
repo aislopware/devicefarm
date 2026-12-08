@@ -1,0 +1,103 @@
+[package]
+name = "farm"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+repository = "https://github.com/aislopware/devicefarm"
+description = "Unified device farm for Android and iOS physical phones, simulators, emulators and vphones: leases, sticky affinity, audit, adb, agent-device, streaming, MCP and Ratatui TUI"
+publish = false
+
+[dependencies]
+anyhow = "1.0.105"
+axum = { version = "0.8.9", features = ["ws", "macros"] }
+base64 = "0.23.1"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+crossterm = { version = "0.29.0", features = ["event-stream"] }
+futures-util = "0.3.34"
+http-body-util = "0.1.5"
+hyper = { version = "1.13.1", features = ["client", "http1"] }
+hyper-util = { version = "0.1.21", features = ["tokio"] }
+jiff = "1.1.0"
+rand = "0.10.4"
+ratatui = {
+  version = "0.30.2",
+  default-features = false,
+  features = ["crossterm_0_29", "layout-cache", "underline-color"]
+}
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "rustls-no-provider"] }
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite", "macros", "migrate"] }
+sse-stream = "0.3.0"
+tokio = { version = "1.54.1", features = ["full"] }
+tokio-tungstenite = "0.30.0"
+toml = "1.2.3"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+tui-scrollview = "0.6.8"
+uuid = { version = "1.29.3", features = ["v4"] }
+
+[dev-dependencies]
+insta = { version = "1.49.0", features = ["json"] }
+proptest = "1.12.0"
+proptest-state-machine = "0.9.0"
+rstest = "0.29.1"
+tempfile = "3.27.0"
+tokio = { version = "1.54.1", features = ["test-util"] }
+tokio-test = "0.4.6"
+tower = { version = "0.5.3", features = ["util"] }
+vt100 = "0.18.1"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "allow"
+unreachable_pub = "allow"
+unused_qualifications = "warn"
+unused_lifetimes = "warn"
+let_underscore_drop = "allow"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[lints.clippy]
+# Broad, then carve out what does not pay for itself in a service like this.
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
+too_many_lines = "allow"
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+cast_possible_wrap = "allow"
+similar_names = "allow"
+doc_markdown = "allow"
+# Picked from restriction: bugs and debugging leftovers.
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+unwrap_used = "warn"
+expect_used = "warn"
+print_stderr = "warn"
+mem_forget = "warn"
+rc_mutex = "warn"
+lossy_float_literal = "warn"
+exit = "warn"
+large_futures = "warn"
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+
+[profile.dev]
+# Line tables are enough for backtraces; full debug info slows linking.
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+# Dependencies once at -O1: tests and the dev hub run fast, rebuilds stay incremental for our crate.
+opt-level = 1
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = true

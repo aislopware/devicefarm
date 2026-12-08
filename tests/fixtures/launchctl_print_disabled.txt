@@ -1,0 +1,9 @@
+disabled services = {
+	"com.apple.PosterBoard" => disabled
+	"com.apple.chronod" => true
+	"com.apple.assistantd" => enabled
+	"com.apple.gamed" => false
+	"com.apple.sharingd" => enabled
+	"com.apple.searchd" => disabled
+	"com.apple.appstored" => enabled
+}

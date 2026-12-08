@@ -1,0 +1,22 @@
+---
+source: tests/fast/protocol.rs
+expression: start
+---
+{
+  "type": "lease_start",
+  "lease_id": "lease0000001",
+  "device_id": "ios-sim-11111111-1111-4111-8111-111111111111",
+  "holder": "alice@example.com",
+  "options": {
+    "agent_device": true,
+    "mode": "slim",
+    "except": [
+      "icloud"
+    ],
+    "baseline": "logged-in",
+    "ephemeral": true,
+    "run_id": "ci-run-42",
+    "label": "smoke",
+    "requester": "onicode"
+  }
+}

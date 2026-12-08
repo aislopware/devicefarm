@@ -1,0 +1,34 @@
+---
+source: tests/fast/protocol.rs
+expression: inv
+---
+{
+  "type": "inventory",
+  "devices": [
+    {
+      "id": "android-TESTANDROID01",
+      "platform": "android",
+      "kind": "real",
+      "driver": "android-usb",
+      "serial": "TESTANDROID01",
+      "model": "Pixel 9",
+      "name": "ExampleCorp Pixel 9",
+      "os_version": "15",
+      "class": "phone",
+      "state": "ready",
+      "tags": [
+        "usb"
+      ],
+      "capabilities": {
+        "adb": true,
+        "agent_device": true,
+        "stream": true,
+        "mjpeg": true,
+        "screenshot": true
+      },
+      "props": {
+        "abi": "arm64-v8a"
+      }
+    }
+  ]
+}

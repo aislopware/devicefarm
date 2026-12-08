@@ -1,0 +1,197 @@
+name: Nightly
+
+# Deep verification that is too slow for every PR: full mutation testing, timeboxed libFuzzer
+# runs with corpus caching, LLVM coverage, high-case DST/property stress, and Miri on pure code.
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_RETRY: 5
+
+jobs:
+  mutants:
+    name: Mutation testing (cargo-mutants)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: nightly-mutants
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152, cargo-mutants@27.1.0
+
+      - name: Run cargo-mutants
+        run: cargo mutants --jobs 4
+
+      - name: Upload mutants.out on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: mutants-out
+          path: mutants.out/
+          if-no-files-found: ignore
+
+  fuzz:
+    name: Fuzz (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - adb_header
+          - protocol_json
+          - text_parsers
+          - ad_pin
+          - cli_passthrough
+          - stream_framing
+          - mcp_jsonrpc
+          - tui_events
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: nightly-fuzz-${{ matrix.target }}
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-binstall@1.29.0
+
+      - name: Install cargo-fuzz
+        run: cargo binstall -y --locked --disable-telemetry cargo-fuzz@0.13.2
+
+      - name: Cache fuzz corpus
+        uses: actions/cache@v6
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: |
+            fuzz-corpus-${{ matrix.target }}-
+
+      - name: Run fuzzer (120s)
+        working-directory: fuzz
+        run: |
+          if [ -f "fuzz_targets/${{ matrix.target }}.rs" ]; then
+            cargo +nightly fuzz run "${{ matrix.target }}" -- -max_total_time=120
+          else
+            echo "target ${{ matrix.target }} not present; skipping"
+          fi
+
+      - name: Upload crash artifacts
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-crash-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}/
+          if-no-files-found: ignore
+
+  coverage:
+    name: Coverage (cargo-llvm-cov)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: llvm-tools-preview
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: nightly-coverage
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152, cargo-llvm-cov@0.9.3
+
+      - name: Generate coverage report
+        run: |
+          cargo llvm-cov nextest --locked --lcov --output-path lcov.info --ignore-filename-regex "/(registry|kache)/"
+          cargo llvm-cov report --summary-only --ignore-filename-regex "/(registry|kache)/"
+
+      - name: Upload lcov.info
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage-lcov
+          path: lcov.info
+
+  proptest-stress:
+    name: High-case DST & property stress
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: nightly-proptest
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+
+      - name: Run with PROPTEST_CASES=2000
+        env:
+          PROPTEST_CASES: "2000"
+        run: cargo nextest run --locked --profile ci
+
+  miri:
+    name: Miri (pure modules)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly
+          components: miri
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: nightly-miri
+
+      - name: Run Miri on pure no-I/O unit tests
+        # Disable isolation only for reading env if needed; restrict to pure lib unit tests.
+        env:
+          MIRIFLAGS: "-Zmiri-disable-isolation"
+        run: cargo +nightly miri test --lib --locked

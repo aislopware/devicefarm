@@ -1,0 +1,6 @@
+{
+  "uploadId": "up-12345",
+  "upload": {
+    "url": "http://127.0.0.1:4801/upload/direct/up-12345?sig=deadbeef"
+  }
+}

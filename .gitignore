@@ -1,0 +1,18 @@
+/target
+/fuzz/target
+/fuzz/corpus
+/fuzz/artifacts
+/mutants.out*
+/lcov.info
+*.db
+*.db-shm
+*.db-wal
+.DS_Store
+/fuzz/*.log
+/fuzz/Cargo.lock
+
+# CI: cargo's home inside the checkout (cached), release archives, version.sh's output
+/.cargo-home
+/dist
+/version.env
+/release-notes.md

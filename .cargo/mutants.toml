@@ -1,0 +1,14 @@
+# cargo-mutants: change the code in small ways (flip conditions, return defaults, drop calls)
+# and check that some test fails. Surviving mutants are untested behaviour.
+test_tool = "nextest"
+additional_cargo_test_args = ["--profile", "mutants"]
+timeout_multiplier = 3.0
+# Keep hub, API, TUI state/views/metrics, and mocked drivers under mutation testing;
+# exclude only thin CLI/TTY/process entrypoints.
+exclude_globs = [
+  "src/main.rs",
+  "src/tui/terminal.rs",
+  "src/tui/mod.rs",
+]
+# Logging and audit text are not behaviour worth a test each.
+exclude_re = ["tracing::", "audit_sys", "impl Debug", "fmt_ts"]

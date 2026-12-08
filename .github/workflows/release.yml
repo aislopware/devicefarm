@@ -1,0 +1,250 @@
+name: Release
+
+# Releases on push to main when Conventional Commits contain a feat, fix, perf, or breaking change
+# since the last v* tag (cliff.toml + deploy/ci/version.sh), or explicitly on a v*.*.* tag push /
+# workflow_dispatch. Builds prebuilt archives for Apple Silicon macOS and Linux x86_64/arm64
+# (glibc 2.35 floor), publishes a GitHub Release (draft -> verify -> publish), and bumps
+# aislopware/homebrew-tap.
+on:
+  push:
+    branches: [main]
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      force_version:
+        description: "Optional semver to force (without leading v, e.g. 0.2.0)"
+        required: false
+        type: string
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_RETRY: 5
+
+jobs:
+  version:
+    name: Compute release version
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.calc.outputs.version }}
+      tag: ${{ steps.calc.outputs.tag }}
+      release: ${{ steps.calc.outputs.release }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: git-cliff@2.14.2
+
+      - name: Determine version and release notes
+        id: calc
+        env:
+          FORCE_VERSION: ${{ inputs.force_version }}
+        run: |
+          set -euo pipefail
+          git fetch --tags --force --quiet
+          if [ -n "${FORCE_VERSION}" ]; then
+            ver="${FORCE_VERSION#v}"
+            echo "VERSION=${ver}" > version.env
+            echo "RELEASE=true" >> version.env
+            git cliff --unreleased --tag "v${ver}" --strip all > release-notes.md
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            ver="${GITHUB_REF_NAME#v}"
+            echo "VERSION=${ver}" > version.env
+            echo "RELEASE=true" >> version.env
+            git cliff --latest --strip all > release-notes.md || true
+          else
+            deploy/ci/version.sh
+          fi
+          # shellcheck disable=SC1091
+          source version.env
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "release=${RELEASE}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload release notes
+        if: steps.calc.outputs.release == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-notes
+          path: release-notes.md
+
+  gate:
+    needs: [version]
+    if: needs.version.outputs.release == 'true'
+    uses: ./.github/workflows/gate.yml
+
+  build:
+    name: Build (${{ matrix.target }})
+    needs: [version, gate]
+    if: needs.version.outputs.release == 'true'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: aarch64-apple-darwin, os: macos-latest, tool: cargo, zig_target: "" }
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-latest, tool: zigbuild, zig_target: "x86_64-unknown-linux-gnu.2.35" }
+          - { target: aarch64-unknown-linux-gnu, os: ubuntu-latest, tool: zigbuild, zig_target: "aarch64-unknown-linux-gnu.2.35" }
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Install zig
+        if: matrix.tool == 'zigbuild'
+        run: pip install --quiet --break-system-packages ziglang==0.17.1
+
+      - name: Install cargo-zigbuild
+        if: matrix.tool == 'zigbuild'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild@0.24.1
+
+      - name: Stamp version
+        run: deploy/ci/set-version.sh "${{ needs.version.outputs.version }}"
+
+      - name: Build release binary (native)
+        if: matrix.tool == 'cargo'
+        run: |
+          cargo build --release --locked --target "${{ matrix.target }}"
+          "target/${{ matrix.target }}/release/farm" --version
+
+      - name: Build release binary (zigbuild)
+        if: matrix.tool == 'zigbuild'
+        run: |
+          cargo zigbuild --release --locked --target "${{ matrix.zig_target }}"
+          if [ "${{ matrix.target }}" = "x86_64-unknown-linux-gnu" ]; then
+            "target/${{ matrix.target }}/release/farm" --version
+          fi
+
+      - name: Package versioned & unversioned archives
+        run: >-
+          deploy/ci/package.sh
+          "${{ matrix.target }}"
+          "target/${{ matrix.target }}/release/farm"
+          "${{ needs.version.outputs.version }}"
+
+      - name: Upload built archives
+        uses: actions/upload-artifact@v7
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/
+
+  publish:
+    name: Publish GitHub Release
+    needs: [version, build]
+    if: needs.version.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-notes
+          path: .
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: Create, verify, and publish release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.version.outputs.version }}
+          RELEASE: "true"
+        run: deploy/ci/release.sh
+
+  # Writes aislopware/homebrew-tap's Formula/farm.rb from packaging/homebrew/farm.rb.in so
+  # `brew install aislopware/tap/farm` installs prebuilt binaries (Intel Macs build from source).
+  # Runs after publish: draft release assets cannot be downloaded publicly.
+  # Accepts either HOMEBREW_TAP_TOKEN directly or BETTER_UPDATE_ROBOT (pulling HOMEBREW_TAP_TOKEN
+  # from the vault with `::add-mask::` before any shell expansion).
+  homebrew-tap:
+    name: Bump aislopware/homebrew-tap
+    needs: [version, publish]
+    if: needs.version.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions: {}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Render formula and update aislopware/homebrew-tap
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          BETTER_UPDATE_ROBOT: ${{ secrets.BETTER_UPDATE_ROBOT }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          umask 077
+
+          # Render and syntax-check before touching any secret.
+          formula="${RUNNER_TEMP}/farm.rb"
+          FARM_REPO="${GITHUB_REPOSITORY}" packaging/homebrew/render.sh "${TAG}" > "${formula}"
+          ruby -c "${formula}"
+
+          token="${HOMEBREW_TAP_TOKEN:-}"
+          if [ -z "${token}" ] && [ -n "${BETTER_UPDATE_ROBOT:-}" ]; then
+            curl -fsSL https://raw.githubusercontent.com/aislopware/better-update/main/install.sh | sh
+            export PATH="$HOME/.local/bin:$PATH"
+            vault="${RUNNER_TEMP}/vault.sh"
+            better-update env pull --environment production --stdout > "${vault}"
+            while IFS= read -r line; do
+              case "${line}" in export\ *) ;; *) continue ;; esac
+              value="${line#*=}"
+              value="${value#\'}"
+              value="${value%\'}"
+              [ -n "${value}" ] && echo "::add-mask::${value}"
+            done < "${vault}"
+            # shellcheck disable=SC1090
+            . "${vault}"
+            rm -f "${vault}"
+            token="${HOMEBREW_TAP_TOKEN:-}"
+          fi
+
+          if [ -z "${token}" ]; then
+            echo "::error::Neither HOMEBREW_TAP_TOKEN nor BETTER_UPDATE_ROBOT is configured"
+            exit 1
+          fi
+
+          git clone --depth 1 "https://x-access-token:${token}@github.com/aislopware/homebrew-tap.git" tap
+          cd tap
+          cp "${formula}" Formula/farm.rb
+          git config user.name "farm-release"
+          git config user.email "release@aislopware.invalid"
+          if git diff --quiet; then
+            echo "Formula/farm.rb is already at ${TAG}"
+          else
+            git commit -am "farm ${TAG#v}"
+            git push
+          fi

@@ -1,0 +1,5 @@
+emu
+avd
+snapshot
+save
+rogue

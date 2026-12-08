@@ -1,0 +1,27 @@
+{
+  "type": "hello",
+  "agent_id": "agent-mac-1",
+  "hostname": "lab-host-1",
+  "version": "0.1.0",
+  "agent_device_version": "0.11.0",
+  "capabilities": {
+    "adb": true,
+    "agent_device": true,
+    "stream": true,
+    "mjpeg": true,
+    "screenshot": true
+  },
+  "catalog": [
+    {
+      "id": "ios-sim:iPhone16Pro:18.5",
+      "platform": "ios",
+      "driver": "ios-simulator",
+      "model": "iPhone 16 Pro",
+      "class": "phone",
+      "os_version": "18.5",
+      "agents": [
+        "agent-mac-1"
+      ]
+    }
+  ]
+}

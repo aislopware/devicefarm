@@ -1,0 +1,58 @@
+---
+source: tests/fast/protocol.rs
+expression: open_streams
+---
+[
+  {
+    "type": "open_stream",
+    "stream_id": "s-1",
+    "device_id": "android-TESTANDROID01",
+    "kind": {
+      "kind": "adb"
+    }
+  },
+  {
+    "type": "open_stream",
+    "stream_id": "s-2",
+    "device_id": "android-TESTANDROID01",
+    "kind": {
+      "kind": "agent_device",
+      "lease_id": "lease0000001"
+    }
+  },
+  {
+    "type": "open_stream",
+    "stream_id": "s-3",
+    "device_id": "android-TESTANDROID01",
+    "kind": {
+      "kind": "screenshot"
+    }
+  },
+  {
+    "type": "open_stream",
+    "stream_id": "s-4",
+    "device_id": "android-TESTANDROID01",
+    "kind": {
+      "kind": "video",
+      "lease_id": "lease0000001"
+    }
+  },
+  {
+    "type": "open_stream",
+    "stream_id": "s-5",
+    "device_id": "android-TESTANDROID01",
+    "kind": {
+      "kind": "mjpeg",
+      "lease_id": "lease0000001"
+    }
+  },
+  {
+    "type": "open_stream",
+    "stream_id": "s-6",
+    "device_id": "android-TESTANDROID01",
+    "kind": {
+      "kind": "input",
+      "lease_id": "lease0000001"
+    }
+  }
+]

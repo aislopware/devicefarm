@@ -1,0 +1,73 @@
+{
+  "runtimes": [
+    {
+      "identifier": "com.apple.CoreSimulator.SimRuntime.iOS-18-5",
+      "version": "18.5",
+      "name": "iOS 18.5",
+      "platform": "iOS",
+      "isAvailable": true
+    },
+    {
+      "identifier": "com.apple.CoreSimulator.SimRuntime.iOS-17-4",
+      "version": "17.4",
+      "name": "iOS 17.4",
+      "platform": "iOS",
+      "isAvailable": true
+    },
+    {
+      "identifier": "com.apple.CoreSimulator.SimRuntime.watchOS-11-0",
+      "version": "11.0",
+      "name": "watchOS 11.0",
+      "platform": "watchOS",
+      "isAvailable": true
+    }
+  ],
+  "devicetypes": [
+    {
+      "identifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-16",
+      "name": "iPhone 16"
+    },
+    {
+      "identifier": "com.apple.CoreSimulator.SimDeviceType.iPad-Air-11-inch-M2",
+      "name": "iPad Air 11-inch (M2)"
+    },
+    {
+      "identifier": "com.apple.CoreSimulator.SimDeviceType.Apple-Watch-Series-10",
+      "name": "Apple Watch Series 10"
+    }
+  ],
+  "devices": {
+    "com.apple.CoreSimulator.SimRuntime.iOS-18-5": [
+      {
+        "udid": "11111111-1111-4111-8111-111111111111",
+        "name": "iPhone 16",
+        "state": "Shutdown",
+        "isAvailable": true,
+        "deviceTypeIdentifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-16"
+      },
+      {
+        "udid": "22222222-2222-4222-8222-222222222222",
+        "name": "iPad Air",
+        "state": "Booted",
+        "isAvailable": true,
+        "deviceTypeIdentifier": "com.apple.CoreSimulator.SimDeviceType.iPad-Air-11-inch-M2"
+      },
+      {
+        "udid": "33333333-3333-4333-8333-333333333333",
+        "name": "Excluded Sim",
+        "state": "Shutdown",
+        "isAvailable": true,
+        "deviceTypeIdentifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-16"
+      }
+    ],
+    "com.apple.CoreSimulator.SimRuntime.iOS-17-4": [
+      {
+        "udid": "44444444-4444-4444-8444-444444444444",
+        "name": "iPhone 15 Legacy",
+        "state": "Shutdown",
+        "isAvailable": true,
+        "deviceTypeIdentifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-16"
+      }
+    ]
+  }
+}

@@ -1,0 +1,13 @@
+toml-version = "v1.1.0"
+
+[files]
+include = ["**/*.toml"]
+exclude = ["target/**", "fuzz/target/**", "dist/**", ".cargo-home/**"]
+
+[format.rules]
+indent-style = "space"
+indent-width = 2
+line-width = 120
+
+[schema]
+enabled = false

@@ -1,0 +1,3 @@
+launch
+--console
+com.example.app
