@@ -570,6 +570,11 @@ fn find_artifact_path(v: &Value) -> Option<String> {
     None
 }
 
+/// Returns `true` when `bytes` begins with the 8-byte PNG signature.
+pub fn is_png(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+}
+
 /// Sniff JPEG vs PNG content type from image magic bytes.
 pub fn sniff_image_content_type(bytes: &[u8]) -> &'static str {
     if bytes.starts_with(&[0xff, 0xd8]) {

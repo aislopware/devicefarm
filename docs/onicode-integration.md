@@ -85,7 +85,7 @@ Follow Onicode's additive backwards-compatible host pattern (`packages/contracts
 
 1. **Per-Lease Endpoint (Preferred for `FarmDeviceHost`):**
    - `POST /v1/leases` with `agent_device: true` returns `access.agent_device_url` (with proper `https://` scheme and omitted standard `:443`/`:80` port) and `access.agent_device_token`.
-   - `GET /v1/leases/{id}/agent-device/health` is unauthenticated for active leases (`404`/`410` if missing/ended) and returns `{ "ok": true, "service": "agent-device-proxy", "rpcProtocolVersion": 3, "capabilities": ["checked-rpc"] }`.
+   - `GET /v1/leases/{id}/agent-device/health` is unauthenticated for active leases (`404`/`410` if missing/ended, `400 AGENT_DEVICE_DISABLED` if the lease was created without `agent_device`) and returns `{ "ok": true, "service": "agent-device-proxy", "rpcProtocolVersion": 3, "capabilities": ["checked-rpc"] }`.
    - `FarmDeviceHost.agentEndpoint(deviceId)` returns `{ baseUrl: access.agent_device_url, token: access.agent_device_token, agentDeviceId: null }`.
    - When `agentDeviceId === null`, Onicode's `AgentDeviceClients.ts` and `AgentDeviceShim.ts` omit client-side targeting and let the hub pin every RPC (`POST /rpc` and `POST /rpc/checked`, accepting both `agent_device.command` and `agent-device.command`, up to 64 MiB body) to the leased device — including re-injecting `iosSimulatorDeviceSet` for isolated simulators and targeting `"device"` for freshly booted vphones without a CoreDevice UDID.
    - On `POST /rpc/checked`, the hub validates `x-agent-device-rpc-protocol: 3` and automatically rewrites upstream `/rpc/checked` to `/rpc` when the target host runs `agent-device < 0.21.46` (preventing 404s during rolling upgrades).
@@ -106,22 +106,24 @@ Follow Onicode's additive backwards-compatible host pattern (`packages/contracts
 |---|---|---|
 | `GET /vendor/serve-sim/helper/<id>/stream.avcc` | `GET {hubUrl}/v1/leases/{leaseId}/stream` | Framed AVCC: `[u32 BE len][u8 tag]` (`1` = `avcC`, `2` = keyframe, `3` = delta, `4` = seed JPEG, `7` = end JSON `{"reason":...}`) |
 | `GET /vendor/serve-sim/helper/<id>/stream.mjpeg` | `GET {hubUrl}/v1/leases/{leaseId}/stream.mjpeg` | `multipart/x-mixed-replace; boundary=frame` with per-frame magic-byte `Content-Type` (`image/jpeg` or `image/png`; universal fallback when AVCC is unavailable or on iOS WebView mobile) |
-| `WS /vendor/serve-sim/helper/ws?device=<id>` | `WS {hubUrl}/v1/leases/{leaseId}/input` | Binary tagged JSON: server `0x83` admitted, `0x82` `ScreenConfig { width, height, orientation, inputUnavailable? }` (`inputUnavailable: true` for all iOS drivers until iOS HID/touch forwarding is bridged); client `0x03` touch, `0x04` button, `0x06` HID key, `0x07` orientation; WS close `4001` on lease end |
+| `WS /vendor/serve-sim/helper/ws?device=<id>` | `WS {hubUrl}/v1/leases/{leaseId}/input` | Binary tagged JSON: server `0x83` admitted, `0x82` `ScreenConfig { width, height, orientation, inputUnavailable? }` (always reports real device/frame dimensions; `inputUnavailable: true` for all iOS drivers until iOS HID/touch forwarding is bridged); client `0x03` touch, `0x04` button, `0x06` HID key (with Shift tracking on Android), `0x07` orientation; WS close `4001` on lease end |
 
 Auth headers on `upstream()` forward the lease's `Authorization: Bearer <handover_or_lease_token>` (or hub Bearer token / Tailscale identity). Both Desktop (`DeviceWorkspace.tsx`, `ThreadPreviewMiniPlayer.tsx`) and Mobile (`threadDevicePreviews.ts`) set `serveSimOnly={host?.kind === "farm" || host?.kind === "simlock"}` and inspect `device.capabilities.stream` / `mjpeg` to pick AVCC or MJPEG automatically.
 
 ---
 
-## 6. Desktop & Mobile UI Wiring Checklist (Follow-up in `aislopware/onicode`)
+## 6. Desktop & Mobile UI Wiring Status (`aislopware/onicode`)
 
-1. **`DeviceSourcesSettings.tsx` + `FarmDeviceHostEditor.tsx`:**
-   - Add **Add source -> Device Farm** flow with Tailscale peer discovery, optional `SecretSourceInput` token (not required when Tailscale WhoIs succeeds), live `device.farmIdentity` verification showing effective `limits`, and sticky vs ephemeral toggle.
+Onicode has replaced `SimlockDeviceHost` with the stable `FarmDeviceHost` in **Settings -> Devices** (no Labs gate).
+
+1. **`DeviceSourcesSettings.tsx` + `FarmDeviceHostEditor.tsx` (Settings -> Devices):**
+   - **Add source -> Device Farm** flow with Tailscale peer discovery, optional `SecretSourceInput` token (not required when Tailscale WhoIs succeeds), live `device.farmIdentity` verification showing effective `limits`, and sticky vs ephemeral toggle.
 2. **`DeviceWorkspace.tsx` & `DeviceControlsRail.tsx`:**
-   - Disable host-shell `run()` drawer controls (`code: 127`) for remote farm hosts.
-   - Label shutdown action **"Return device to farm"** (with optional stop toggle for virtual devices).
-   - Enable the Screenshot toolbar button (using `GET /v1/leases/{id}/screenshot?format=png`).
-   - Display queue wait explanations from `GET /v1/queue` when a boot/lease is waiting for capacity.
+   - Host-shell `run()` drawer controls are disabled (`code: 127`) for remote farm hosts.
+   - Shutdown action is labeled **"Return device to farm"** (with optional stop toggle for virtual devices).
+   - Screenshot toolbar button uses `GET /v1/leases/{id}/screenshot?format=png` (guaranteed PNG across all drivers).
+   - Queue wait explanations from `GET /v1/queue` are displayed when a boot/lease is waiting for capacity.
 3. **Multi-hub CLI & TUI management:**
    - Users can configure and switch hubs with `farm join`, `farm use`, `farm leave`, `farm hub ls --probe`, `farm hub agents|drain|undrain`, `farm agent join|leave|status`, and `farm config show|set|unset` (or switch hubs live in `farm tui` via `H` and drain/undrain agents via `D`), sharing `~/.config/farm/config.toml` (`0600`) cleanly alongside Onicode's `farmDeviceHosts` settings.
-4. **Deprecation of `SimlockDeviceHost`:**
-   - Because `farm` exposes `/v1/identity`, `/v1/catalog`, `/v1/status`, unified `/v1/agent-device`, `/v1/leases/{id}/renew`, `/v1/leases/{id}/stream`, and `/v1/leases/{id}/input`, existing `simlockDeviceHosts` entries can point at a `farm` hub immediately during migration and transition cleanly to `farmDeviceHosts`.
+4. **Replacement of `SimlockDeviceHost`:**
+   - `FarmDeviceHost` supersedes `SimlockDeviceHost` as a stable host in **Settings -> Devices** without a Labs gate, while `farm` retains `/v1/identity`, `/v1/catalog`, `/v1/status`, unified `/v1/agent-device`, `/v1/leases/{id}/renew`, `/v1/leases/{id}/stream`, and `/v1/leases/{id}/input` compatibility for external CLI/proxy callers.

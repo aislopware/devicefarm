@@ -22,7 +22,8 @@ use super::alloc::AllocError;
 use super::identity::{AuthError, Principal};
 use super::streams::{
     MAX_RPC_BYTES, bridge_input_ws, capture_device_screenshot, capture_lease_logs, forward_to_lease_proxy,
-    image_response, screenshot_via_agent_device, serve_avcc_stream, serve_mjpeg_stream, validate_rpc_protocol_header,
+    image_response, is_png, screenshot_via_agent_device, serve_avcc_stream, serve_mjpeg_stream,
+    validate_rpc_protocol_header,
 };
 use super::{HandoverToken, Hub, IdempotencyEntry, LeaseRow, ViaProxy};
 use crate::proto::{
@@ -1095,7 +1096,6 @@ async fn device_screenshot(
 
 #[derive(Deserialize)]
 struct LeaseAccessQuery {
-    #[allow(dead_code)]
     format: Option<String>,
     token: Option<String>,
 }
@@ -1108,11 +1108,33 @@ async fn lease_screenshot(
     Query(q): Query<LeaseAccessQuery>,
 ) -> R<Response> {
     let lease = authorize_lease_access(&hub, peer, &h, q.token.as_deref(), &id).await?;
+    let want_png = q.format.as_deref().is_some_and(|f| f.eq_ignore_ascii_case("png"));
     match capture_device_screenshot(&hub, &lease.device_id).await {
-        Ok(img) => Ok(image_response(img)),
+        Ok(img) if !want_png || is_png(&img) => Ok(image_response(img)),
+        Ok(_) => {
+            if lease.agent_device_token.is_some()
+                && let Ok(ad_img) = screenshot_via_agent_device(&hub, &lease).await
+                && is_png(&ad_img)
+            {
+                return Ok(image_response(ad_img));
+            }
+            Err(err(
+                StatusCode::BAD_GATEWAY,
+                "SCREENSHOT_NOT_PNG",
+                "device screenshot was not PNG; upgrade the device agent or omit format=png",
+            ))
+        }
         Err(first_err) => {
             if lease.agent_device_token.is_some() {
-                return screenshot_via_agent_device(&hub, &lease).await.map(image_response);
+                let img = screenshot_via_agent_device(&hub, &lease).await?;
+                if want_png && !is_png(&img) {
+                    return Err(err(
+                        StatusCode::BAD_GATEWAY,
+                        "SCREENSHOT_NOT_PNG",
+                        "agent-device screenshot was not PNG",
+                    ));
+                }
+                return Ok(image_response(img));
             }
             Err(first_err)
         }
@@ -1225,6 +1247,13 @@ async fn proxy_agent_device(
         return Err(err(StatusCode::GONE, "LEASE_ENDED", "lease has ended"));
     }
     if req.method() == Method::GET && rest == "health" {
+        if l.agent_device_token.is_none() {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                "AGENT_DEVICE_DISABLED",
+                "lease was not created with agent_device enabled",
+            ));
+        }
         return Ok(Json(json!({
             "ok": true,
             "service": "agent-device-proxy",
@@ -2510,7 +2539,32 @@ mod tests {
         assert_eq!(vp_pin.name, "vm-01");
         assert_eq!(vp_pin.ios_simulator_device_set, None);
 
-        // 4. Unauthenticated per-lease GET /v1/leases/{id}/agent-device/health -> 200 while active, 410 after end.
+        // 4. Unauthenticated per-lease GET /v1/leases/{id}/agent-device/health:
+        //    - 400 AGENT_DEVICE_DISABLED when the lease was created without agent_device
+        //    - 200 OK while active with an agent_device_token
+        //    - 410 GONE after the lease ends.
+        let lh_disabled = app
+            .clone()
+            .oneshot(loopback_req(
+                Method::GET,
+                &format!("/v1/leases/{}/agent-device/health", vp_lease.id),
+                None,
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(lh_disabled.status(), StatusCode::BAD_REQUEST);
+        let lh_dis_err: ApiErrorBody =
+            serde_json::from_slice(&axum::body::to_bytes(lh_disabled.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(lh_dis_err.code.as_deref(), Some("AGENT_DEVICE_DISABLED"));
+
+        sqlx::query("UPDATE leases SET agent_device_token = ? WHERE id = ?")
+            .bind("ad-tok-sim-health")
+            .bind(&sim_lease.id)
+            .execute(&hub.db)
+            .await
+            .unwrap();
+
         let lh = app
             .clone()
             .oneshot(loopback_req(
@@ -2562,6 +2616,15 @@ mod tests {
         let uh_json: Value =
             serde_json::from_slice(&axum::body::to_bytes(uh.into_body(), 4096).await.unwrap()).unwrap();
         assert_eq!(uh_json["service"], "agent-device-proxy");
+
+        // Enable agent_device capability on agent-a so unified lease.allocate (`agent_device: true`) selects it.
+        hub.agents
+            .lock()
+            .await
+            .get_mut("agent-a")
+            .unwrap()
+            .capabilities
+            .agent_device = true;
 
         // 6. Unified lease.allocate / heartbeat / release return BOTH data.lease envelope AND flat fields.
         let alloc_resp = app

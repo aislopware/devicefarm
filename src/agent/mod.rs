@@ -80,6 +80,8 @@ pub struct Agent {
     health_tracker: Mutex<health::LeaseHealthTracker>,
     /// Host memory pressure hysteresis tracker.
     pressure_tracker: Mutex<health::MemoryPressureTracker>,
+    /// Cached `(width, height)` probed from captured frames for devices without `props["screen"]`.
+    screen_dims: Mutex<HashMap<String, (u32, u32)>>,
 }
 
 fn effective_driver(d: &DeviceInfo) -> DriverKind {
@@ -189,6 +191,7 @@ async fn run_inner(cfg: AgentConfig, cmd_runner: Arc<dyn runner::CommandRunner>,
         scanning: Mutex::default(),
         health_tracker: Mutex::default(),
         pressure_tracker: Mutex::default(),
+        screen_dims: Mutex::default(),
     });
 
     if let Some(ad) = &agent.ad {
@@ -380,9 +383,15 @@ impl Agent {
         }
 
         let has_ad = self.ad.is_some();
+        let cached_dims = self.screen_dims.lock().await.clone();
         for d in &mut all {
             if has_ad {
                 d.capabilities.agent_device = true;
+            }
+            if !d.props.contains_key("screen")
+                && let Some((w, h)) = cached_dims.get(&d.id)
+            {
+                d.props.insert("screen".into(), format!("{w}x{h}"));
             }
             for tag in &self.cfg.tags {
                 if !d.tags.contains(tag) {
@@ -495,8 +504,32 @@ impl Agent {
         Err(anyhow!("hub closed the session"))
     }
 
+    async fn record_frame_dimensions(&self, device_id: &str, bytes: &[u8]) {
+        if let Some(dims) = stream::parse_image_dimensions(bytes) {
+            self.screen_dims.lock().await.insert(device_id.to_string(), dims);
+        }
+    }
+
+    async fn resolve_device_for_input(&self, mut d: DeviceInfo) -> DeviceInfo {
+        if stream::parse_screen_dimensions_from_prop(&d).is_some() {
+            return d;
+        }
+        let cached = self.screen_dims.lock().await.get(&d.id).copied();
+        let probed = if cached.is_some() {
+            cached
+        } else if let Ok(Ok(frame)) = tokio::time::timeout(Duration::from_secs(5), self.capture_live_frame(&d)).await {
+            stream::parse_image_dimensions(&frame)
+        } else {
+            None
+        };
+        if let Some((w, h)) = probed {
+            d.props.insert("screen".into(), format!("{w}x{h}"));
+        }
+        d
+    }
+
     async fn capture_screenshot(&self, d: &DeviceInfo) -> Result<Vec<u8>> {
-        match effective_driver(d) {
+        let bytes = match effective_driver(d) {
             DriverKind::AndroidUsb => match &self.android {
                 Some(a) => a.screenshot(d).await,
                 None => crate::adb::exec_out(&d.serial, "screencap -p").await,
@@ -513,16 +546,25 @@ impl Agent {
                 Some(i) => i.screenshot(d).await,
                 None => Err(anyhow!("iOS is not enabled on this agent")),
             },
-        }
+        }?;
+        self.record_frame_dimensions(&d.id, &bytes).await;
+        Ok(bytes)
     }
 
     async fn capture_live_frame(&self, d: &DeviceInfo) -> Result<Vec<u8>> {
-        if effective_driver(d) == DriverKind::IosSimulator
-            && let Some(s) = &self.ios_sim
-        {
-            return s.screenshot_jpeg(d).await;
-        }
-        self.capture_screenshot(d).await
+        let bytes = match effective_driver(d) {
+            DriverKind::IosSimulator => match &self.ios_sim {
+                Some(s) => s.screenshot_jpeg(d).await?,
+                None => self.capture_screenshot(d).await?,
+            },
+            DriverKind::IosPhysical | DriverKind::Vphone => match &self.ios {
+                Some(i) => i.live_frame(d).await?,
+                None => self.capture_screenshot(d).await?,
+            },
+            _ => return self.capture_screenshot(d).await,
+        };
+        self.record_frame_dimensions(&d.id, &bytes).await;
+        Ok(bytes)
     }
 
     async fn capture_logs(&self, d: &DeviceInfo, lines: u32, filter: Option<&str>) -> Result<String> {
@@ -691,6 +733,7 @@ impl Agent {
                 stream::serve_video(ws, capture).await?;
             }
             StreamKind::Input { .. } => {
+                let d = self.resolve_device_for_input(d).await;
                 let (adb_bin, adb_port) = if effective_driver(&d) == DriverKind::AndroidEmulator {
                     match &self.android_emu {
                         Some(e) => (e.adb_bin().to_string(), Some(e.active_target(&d).await.0)),

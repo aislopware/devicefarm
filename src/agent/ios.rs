@@ -400,7 +400,7 @@ impl Ios {
                     capabilities: DeviceCapabilities {
                         adb: false,
                         agent_device: false,
-                        stream: false,
+                        stream: true,
                         mjpeg: true,
                         screenshot: true,
                     },
@@ -426,15 +426,16 @@ impl Ios {
                     let h = self.read_state(&name, "holder");
                     (until > now() && !h.is_empty() && !h.starts_with("farm:")).then_some(h)
                 };
+                let mut device_info_val = None;
                 let (state, detail) = if let Some(h) = other_holder {
                     (DeviceState::Unavailable, Some(format!("leased externally by {h}")))
                 } else if !running {
                     (DeviceState::Stopped, None)
-                } else if self
+                } else if let Ok(info) = self
                     .rpc(&name, "device.info", serde_json::json!({}), Duration::from_secs(4))
                     .await
-                    .is_ok()
                 {
+                    device_info_val = Some(info);
                     (DeviceState::Ready, None)
                 } else {
                     (DeviceState::Unavailable, Some("starting or stopping".into()))
@@ -444,6 +445,9 @@ impl Ios {
                 if let Some(c) = c {
                     props.insert("udid".into(), c.udid.clone());
                     props.insert("product".into(), c.product.clone());
+                }
+                if let Some((w, h)) = device_info_val.as_ref().and_then(parse_vphone_screen_dimensions) {
+                    props.insert("screen".into(), format!("{w}x{h}"));
                 }
                 props.insert("running".into(), running.to_string());
                 out.push(DeviceInfo {
@@ -637,13 +641,10 @@ impl Ios {
         }
     }
 
-    pub async fn screenshot(&self, d: &DeviceInfo) -> Result<Vec<u8>> {
-        if d.kind == DeviceKind::Real {
-            return self.capture_real_screenshot(&d.serial).await;
-        }
+    async fn capture_vphone_screenshot(&self, name: &str) -> Result<Vec<u8>> {
         let r = self
             .rpc(
-                &d.serial,
+                name,
                 "screen.screenshot",
                 serde_json::json!({}),
                 Duration::from_secs(30),
@@ -653,7 +654,68 @@ impl Ios {
             .get("data")
             .and_then(Value::as_str)
             .ok_or_else(|| anyhow!("no image data"))?;
-        Ok(base64::engine::general_purpose::STANDARD.decode(data)?)
+        let bytes = base64::engine::general_purpose::STANDARD.decode(data)?;
+        if bytes.is_empty() {
+            bail!("vphone screen.screenshot returned empty image");
+        }
+        Ok(bytes)
+    }
+
+    async fn convert_to_png(&self, raw: Vec<u8>) -> Result<Vec<u8>> {
+        static CONV_N: AtomicU64 = AtomicU64::new(0);
+        if is_png(&raw) {
+            return Ok(raw);
+        }
+        let n = CONV_N.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let in_path = std::env::temp_dir().join(format!("farm-ios-conv-in-{pid}-{n}.img"));
+        let out_path = std::env::temp_dir().join(format!("farm-ios-conv-out-{pid}-{n}.png"));
+        let _in_guard = TempFileGuard(in_path.clone());
+        let _out_guard = TempFileGuard(out_path.clone());
+        std::fs::write(&in_path, &raw).context("write temp image for PNG conversion")?;
+        let in_str = in_path.display().to_string();
+        let out_str = out_path.display().to_string();
+        let out = self
+            .runner
+            .run(
+                CommandSpec::new("/usr/bin/sips")
+                    .args(["-s", "format", "png", &in_str, "--out", &out_str])
+                    .timeout(Duration::from_secs(15)),
+            )
+            .await
+            .context("convert iOS screenshot to PNG via sips")?;
+        if !out.success() {
+            let stderr = out.stderr_str().trim().to_string();
+            bail!("sips PNG conversion failed: {stderr}");
+        }
+        if let Some(png) = read_png_bytes(&out_path, &out.stdout) {
+            return Ok(png);
+        }
+        bail!("sips PNG conversion produced no valid PNG bytes")
+    }
+
+    /// Capture a PNG screenshot for `d` (transcoding JPEG/TIFF via `/usr/bin/sips` when needed).
+    pub async fn screenshot(&self, d: &DeviceInfo) -> Result<Vec<u8>> {
+        let raw = if d.kind == DeviceKind::Real {
+            self.capture_real_screenshot(&d.serial).await?
+        } else {
+            self.capture_vphone_screenshot(&d.serial).await?
+        };
+        self.convert_to_png(raw).await
+    }
+
+    /// Capture one live stream frame for `d` (preserving JPEG/PNG natively; converting TIFF if needed).
+    pub async fn live_frame(&self, d: &DeviceInfo) -> Result<Vec<u8>> {
+        let raw = if d.kind == DeviceKind::Real {
+            self.capture_real_screenshot(&d.serial).await?
+        } else {
+            self.capture_vphone_screenshot(&d.serial).await?
+        };
+        if is_png_or_jpeg(&raw) {
+            Ok(raw)
+        } else {
+            self.convert_to_png(raw).await
+        }
     }
 
     /// Best-effort log capture for vphones (via RPC) or an actionable explanation when host log
@@ -701,19 +763,81 @@ impl Drop for TempFileGuard {
     }
 }
 
+const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
+const JPEG_MAGIC: &[u8] = &[0xff, 0xd8, 0xff];
+const TIFF_LE_MAGIC: &[u8] = b"II*\x00";
+const TIFF_BE_MAGIC: &[u8] = b"MM\x00*";
+
+/// Returns `true` when `bytes` begins with the 8-byte PNG signature.
+pub fn is_png(bytes: &[u8]) -> bool {
+    bytes.starts_with(PNG_MAGIC)
+}
+
 fn is_png_or_jpeg(bytes: &[u8]) -> bool {
-    const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
-    const JPEG_MAGIC: &[u8] = &[0xff, 0xd8, 0xff];
-    bytes.starts_with(PNG_MAGIC) || bytes.starts_with(JPEG_MAGIC)
+    is_png(bytes) || bytes.starts_with(JPEG_MAGIC)
+}
+
+fn is_supported_image(bytes: &[u8]) -> bool {
+    is_png_or_jpeg(bytes) || bytes.starts_with(TIFF_LE_MAGIC) || bytes.starts_with(TIFF_BE_MAGIC)
 }
 
 fn read_screenshot_bytes(path: &std::path::Path, stdout: &[u8]) -> Option<Vec<u8>> {
     if let Ok(bytes) = std::fs::read(path)
-        && is_png_or_jpeg(&bytes)
+        && is_supported_image(&bytes)
     {
         return Some(bytes);
     }
-    is_png_or_jpeg(stdout).then(|| stdout.to_vec())
+    is_supported_image(stdout).then(|| stdout.to_vec())
+}
+
+fn read_png_bytes(path: &std::path::Path, stdout: &[u8]) -> Option<Vec<u8>> {
+    if let Ok(bytes) = std::fs::read(path)
+        && is_png(&bytes)
+    {
+        return Some(bytes);
+    }
+    is_png(stdout).then(|| stdout.to_vec())
+}
+
+/// Extract screen `(width, height)` from a `vphone` `device.info` JSON payload when present.
+pub fn parse_vphone_screen_dimensions(info: &Value) -> Option<(u32, u32)> {
+    let parse_pair = |obj: &serde_json::Map<String, Value>, w_key: &str, h_key: &str| {
+        let w = obj
+            .get(w_key)
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())?;
+        let h = obj
+            .get(h_key)
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())?;
+        (w > 0 && h > 0).then_some((w, h))
+    };
+    let obj = info.as_object()?;
+    if let Some(s) = obj.get("screen").and_then(Value::as_str)
+        && let Some((ws, hs)) = s.split_once('x').or_else(|| s.split_once('X'))
+        && let (Ok(w), Ok(h)) = (ws.trim().parse::<u32>(), hs.trim().parse::<u32>())
+        && w > 0
+        && h > 0
+    {
+        return Some((w, h));
+    }
+    for (wk, hk) in [
+        ("screenWidth", "screenHeight"),
+        ("screen_width", "screen_height"),
+        ("width", "height"),
+    ] {
+        if let Some(dims) = parse_pair(obj, wk, hk) {
+            return Some(dims);
+        }
+    }
+    for nested_key in ["display", "screen"] {
+        if let Some(nested) = obj.get(nested_key).and_then(Value::as_object)
+            && let Some(dims) = parse_pair(nested, "width", "height")
+        {
+            return Some(dims);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -760,5 +884,120 @@ mod tests {
         };
         let vp_msg = drv.logs(&vphone, 100, None).await.unwrap();
         assert!(vp_msg.contains("agent-device"));
+    }
+
+    #[test]
+    fn parse_vphone_screen_dimensions_handles_multiple_shapes() {
+        assert_eq!(
+            parse_vphone_screen_dimensions(&serde_json::json!({ "screen": "1179x2556" })),
+            Some((1179, 2556))
+        );
+        assert_eq!(
+            parse_vphone_screen_dimensions(&serde_json::json!({ "screenWidth": 1290, "screenHeight": 2796 })),
+            Some((1290, 2796))
+        );
+        assert_eq!(
+            parse_vphone_screen_dimensions(&serde_json::json!({ "display": { "width": 1024, "height": 1366 } })),
+            Some((1024, 1366))
+        );
+        assert_eq!(parse_vphone_screen_dimensions(&serde_json::json!({})), None);
+    }
+
+    #[tokio::test]
+    async fn ios_vphone_screenshot_transcodes_jpeg_to_png_while_live_frame_keeps_jpeg() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        use crate::agent::runner::{CommandOutput, CommandRunner, CommandSpec};
+
+        struct SipsRunner {
+            png: Vec<u8>,
+            calls: std::sync::atomic::AtomicUsize,
+        }
+        impl CommandRunner for SipsRunner {
+            fn run(&self, spec: CommandSpec) -> crate::agent::runner::RunnerFuture<'_> {
+                Box::pin(async move {
+                    self.calls.fetch_add(1, Ordering::Relaxed);
+                    assert_eq!(spec.program, "/usr/bin/sips");
+                    let out_path = spec
+                        .args
+                        .windows(2)
+                        .find_map(|w| (w[0] == "--out").then(|| PathBuf::from(&w[1])))
+                        .unwrap();
+                    std::fs::write(&out_path, &self.png)?;
+                    Ok(CommandOutput::ok(Vec::new()))
+                })
+            }
+        }
+
+        let jpeg = vec![
+            0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0xff, 0xd9,
+        ];
+        let png = b"\x89PNG\r\n\x1a\nFAKE_PNG_CONVERTED".to_vec();
+
+        // Spin up a tiny loopback RPC responder mimicking a vphone returning JPEG from screen.screenshot.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let b64_jpeg = base64::engine::general_purpose::STANDARD.encode(&jpeg);
+        let rpc_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let body = serde_json::json!({ "result": { "data": b64_jpeg } }).to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::write(state_dir.join("vm-1.port"), port.to_string()).unwrap();
+        std::fs::write(state_dir.join("vm-1.token"), "vp-tok").unwrap();
+
+        let runner = Arc::new(SipsRunner {
+            png: png.clone(),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let cfg = IosConfig {
+            vphone_home: Some(dir.path().display().to_string()),
+            vphone_machines: Some(dir.path().display().to_string()),
+            ..IosConfig::default()
+        };
+        let drv = Ios::with_runner(cfg, runner.clone());
+        let vphone = DeviceInfo {
+            id: "ios-vphone-vm-1".into(),
+            platform: Platform::Ios,
+            kind: DeviceKind::Virtual,
+            driver: Some(DriverKind::Vphone),
+            serial: "vm-1".into(),
+            model: "vphone".into(),
+            name: "vm-1".into(),
+            os_version: "18.5".into(),
+            class: Some("phone".into()),
+            state: DeviceState::Ready,
+            detail: None,
+            tags: vec!["vphone".into()],
+            capabilities: DeviceCapabilities::default(),
+            props: BTreeMap::new(),
+        };
+
+        // live_frame keeps JPEG natively without invoking sips.
+        let frame = drv.live_frame(&vphone).await.unwrap();
+        assert_eq!(frame, jpeg);
+        assert_eq!(runner.calls.load(Ordering::Relaxed), 0);
+
+        // screenshot guarantees PNG bytes by transcoding via sips.
+        let shot = drv.screenshot(&vphone).await.unwrap();
+        assert_eq!(shot, png);
+        assert!(is_png(&shot));
+        assert_eq!(runner.calls.load(Ordering::Relaxed), 1);
+
+        let _ = rpc_task.await;
     }
 }

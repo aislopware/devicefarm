@@ -19,7 +19,8 @@ use farm::tui::state::{ApiResponse, Effect, Msg, SseStatus};
 use farm::tui::worker::Worker;
 
 use crate::common::{
-    ADMIN_TOKEN, CI_TOKEN, RecordedAgentEvent, TestFarm, android_device, ios_sim_device, synthetic_png, test_hub_config,
+    ADMIN_TOKEN, CI_TOKEN, RecordedAgentEvent, TestFarm, android_device, ios_sim_device, synthetic_jpeg, synthetic_png,
+    test_hub_config,
 };
 
 #[tokio::test]
@@ -181,8 +182,48 @@ async fn live_sse_screenshot_video_mjpeg_and_ws_input_close_4001() {
     let dev_png = client.screenshot(&lease.device_id).await.unwrap();
     assert_eq!(dev_png, synthetic_png());
 
-    // 3. Open AVCC video stream, MJPEG stream, and WS input stream concurrently.
+    // 2b. When ?format=png is requested and the primary stream returns non-PNG (e.g. JPEG from a
+    //     legacy agent), the hub falls back to agent-device for PNG or returns 502 SCREENSHOT_NOT_PNG.
+    *farm.screenshot_bytes.lock().await = Some(synthetic_jpeg());
     let http = reqwest::Client::new();
+    let raw_no_fmt = http
+        .get(format!("{}/v1/leases/{}/screenshot", farm.base_url, lease.id))
+        .bearer_auth(ADMIN_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(raw_no_fmt.status(), reqwest::StatusCode::OK);
+    assert_eq!(raw_no_fmt.headers()["content-type"], "image/jpeg");
+
+    let non_png_err = http
+        .get(format!(
+            "{}/v1/leases/{}/screenshot?format=png",
+            farm.base_url, lease.id
+        ))
+        .bearer_auth(ADMIN_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(non_png_err.status(), reqwest::StatusCode::BAD_GATEWAY);
+    let non_png_body: Value = non_png_err.json().await.unwrap();
+    assert_eq!(non_png_body["code"], "SCREENSHOT_NOT_PNG");
+
+    let ad_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x04\x38\x00\x00\x09\x60FAKE_AD_PNG".to_vec();
+    let png_b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &ad_png);
+    *farm.proxy_responder.lock().await = Some(Arc::new(move |_path: &str, _body: &[u8]| {
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": "farm-screenshot",
+            "result": { "data": { "imageBase64": png_b64 } }
+        });
+        (200, "application/json".into(), serde_json::to_vec(&body).unwrap())
+    }));
+    let fallback_png = client.lease_screenshot(&lease.id).await.unwrap();
+    assert_eq!(fallback_png, ad_png);
+    *farm.proxy_responder.lock().await = None;
+    *farm.screenshot_bytes.lock().await = Some(synthetic_png());
+
+    // 3. Open AVCC video stream, MJPEG stream, and WS input stream concurrently.
     let mut avcc_resp = http
         .get(format!("{}/v1/leases/{}/stream", farm.base_url, lease.id))
         .bearer_auth(ADMIN_TOKEN)

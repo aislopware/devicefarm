@@ -16,7 +16,7 @@ use farm::agent::android::{
 use farm::agent::android_emu::{
     AdbServerRecord, AndroidEmu, AndroidEmuConfig, DEFAULT_ISOLATED_ADB_PORT, SHARED_ADB_PORT, emulator_launch_args,
     is_boot_ready, is_own_adb_server_cmdline, isolated_adb_env, parse_adb_devices_output, parse_avd_config_ini,
-    parse_avd_list, scan_system_images, validate_adb_server_port,
+    parse_avd_list, parse_avd_screen_size, scan_system_images, validate_adb_server_port,
 };
 use farm::agent::health::{
     CapacityConfig, CapacityStrategy, HealthAction, HostResources, LeaseHealthTracker, MemoryPressureLevel,
@@ -32,9 +32,10 @@ use farm::agent::ios_sim::{
 };
 use farm::agent::runner::{CommandOutput, FakeRunner};
 use farm::agent::stream::{
-    INPUT_BUTTON, INPUT_KEY, INPUT_ORIENTATION, INPUT_SCROLL, INPUT_TOUCH, InputEvent, SERVER_ADMITTED, TAG_SEED_JPEG,
-    decode_video_frame, encode_len_prefixed, encode_server_frame, encode_video_frame, hid_usage_to_android_keycode,
-    parse_input_frame, parse_screen_dimensions, take_len_prefixed, translate_android_input,
+    AndroidInputState, HID_LEFT_SHIFT, HID_RIGHT_SHIFT, INPUT_BUTTON, INPUT_KEY, INPUT_ORIENTATION, INPUT_SCROLL,
+    INPUT_TOUCH, InputEvent, SERVER_ADMITTED, TAG_SEED_JPEG, decode_video_frame, encode_len_prefixed,
+    encode_server_frame, encode_video_frame, hid_usage_to_android_keycode, hid_usage_to_shifted_char,
+    parse_image_dimensions, parse_input_frame, parse_screen_dimensions, take_len_prefixed, translate_android_input,
 };
 use farm::api::FarmClient;
 use farm::doctor::{CheckStatus, parse_df_avail_kib, parse_fseventsd_rss_kib, run_doctor, summarize_hub_agents};
@@ -277,6 +278,11 @@ fn android_emu_pure_guards_args_readiness_and_parsers() {
     assert_eq!(model, "pixel_9");
     assert_eq!(api, "35");
     assert_eq!(tag.as_deref(), Some("google_apis_playstore"));
+    assert_eq!(
+        parse_avd_screen_size("hw.lcd.width=1080\nhw.lcd.height=2424\n").as_deref(),
+        Some("1080x2424")
+    );
+    assert_eq!(parse_avd_screen_size("hw.lcd.width=1080\n"), None);
 
     // scan_system_images in tempdir.
     let sdk = tempfile::tempdir().unwrap();
@@ -427,6 +433,7 @@ async fn physical_android_and_ios_clean_slate_teardown() {
     assert_eq!(ios_devs[1].state, DeviceState::Unavailable);
     assert!(ios_devs[0].capabilities.screenshot);
     assert!(ios_devs[0].capabilities.mjpeg);
+    assert!(ios_devs[0].capabilities.stream);
 
     ios.prepare(&ios_devs[0], "l-ios-1", "alice").await.unwrap();
     ios.release(&ios_devs[0], false).await;
@@ -716,12 +723,31 @@ fn stream_framing_and_android_input_translation() {
 
     assert_eq!(hid_usage_to_android_keycode(4), Some("KEYCODE_A"));
     assert_eq!(hid_usage_to_android_keycode(40), Some("KEYCODE_ENTER"));
+    assert_eq!(hid_usage_to_shifted_char(4), Some('A'));
+    assert_eq!(hid_usage_to_shifted_char(31), Some('@'));
+    assert_eq!(hid_usage_to_shifted_char(56), Some('?'));
     assert_eq!(
         parse_screen_dimensions(&android_device("S1", "Pixel", "15")),
         (1080, 2400)
     );
+    let mut ipad = ios_sim_device(
+        "22222222-2222-4222-8222-222222222222",
+        "iPad Pro",
+        "18.5",
+        DeviceState::Ready,
+    );
+    assert_eq!(parse_screen_dimensions(&ipad), (1024, 1366));
+    ipad.props.insert("screen".into(), "2048x2732".into());
+    assert_eq!(parse_screen_dimensions(&ipad), (2048, 2732));
 
-    let mut start = None;
+    let mut png_ihdr = b"\x89PNG\r\n\x1a\n".to_vec();
+    png_ihdr.extend_from_slice(&13u32.to_be_bytes());
+    png_ihdr.extend_from_slice(b"IHDR");
+    png_ihdr.extend_from_slice(&1440u32.to_be_bytes());
+    png_ihdr.extend_from_slice(&3200u32.to_be_bytes());
+    assert_eq!(parse_image_dimensions(&png_ihdr), Some((1440, 3200)));
+
+    let mut state = AndroidInputState::default();
     assert_eq!(
         translate_android_input(
             &InputEvent::Touch {
@@ -731,7 +757,7 @@ fn stream_framing_and_android_input_translation() {
             },
             1000,
             2000,
-            &mut start
+            &mut state
         ),
         None
     );
@@ -744,7 +770,7 @@ fn stream_framing_and_android_input_translation() {
             },
             1000,
             2000,
-            &mut start
+            &mut state
         ),
         Some("input tap 500 1000".into())
     );
@@ -757,7 +783,7 @@ fn stream_framing_and_android_input_translation() {
         },
         1000,
         2000,
-        &mut start,
+        &mut state,
     );
     assert_eq!(
         translate_android_input(
@@ -768,13 +794,98 @@ fn stream_framing_and_android_input_translation() {
             },
             1000,
             2000,
-            &mut start
+            &mut state
         ),
         Some("input swipe 100 200 900 1800 150".into())
     );
     assert_eq!(
-        translate_android_input(&InputEvent::Button("back".into()), 1000, 2000, &mut start),
+        translate_android_input(&InputEvent::Button("back".into()), 1000, 2000, &mut state),
         Some("input keyevent KEYCODE_BACK".into())
+    );
+
+    // Orientation translates to accelerometer_rotation=0 + user_rotation 0..3.
+    for (ori, rot) in [
+        ("portrait", 0),
+        ("landscape_left", 1),
+        ("portrait_upside_down", 2),
+        ("landscape_right", 3),
+    ] {
+        assert_eq!(
+            translate_android_input(&InputEvent::Orientation(ori.into()), 1000, 2000, &mut state),
+            Some(format!(
+                "settings put system accelerometer_rotation 0 && settings put system user_rotation {rot}"
+            ))
+        );
+    }
+
+    // Shift tracking (left 0xe1 and right 0xe5) emits shifted text and falls back to keycode for non-char keys.
+    assert_eq!(
+        translate_android_input(
+            &InputEvent::Key {
+                down: true,
+                usage: HID_LEFT_SHIFT
+            },
+            1000,
+            2000,
+            &mut state
+        ),
+        None
+    );
+    assert!(state.shift_held());
+    assert_eq!(
+        translate_android_input(&InputEvent::Key { down: true, usage: 4 }, 1000, 2000, &mut state),
+        Some("input text 'A'".into())
+    );
+    assert_eq!(
+        translate_android_input(&InputEvent::Key { down: true, usage: 30 }, 1000, 2000, &mut state),
+        Some("input text '!'".into())
+    );
+    // Holding right shift too and releasing left shift keeps shift active until both are up.
+    assert_eq!(
+        translate_android_input(
+            &InputEvent::Key {
+                down: true,
+                usage: HID_RIGHT_SHIFT
+            },
+            1000,
+            2000,
+            &mut state
+        ),
+        None
+    );
+    assert_eq!(
+        translate_android_input(
+            &InputEvent::Key {
+                down: false,
+                usage: HID_LEFT_SHIFT
+            },
+            1000,
+            2000,
+            &mut state
+        ),
+        None
+    );
+    assert!(state.shift_held());
+    assert_eq!(
+        translate_android_input(&InputEvent::Key { down: true, usage: 40 }, 1000, 2000, &mut state),
+        Some("input keyevent KEYCODE_ENTER".into())
+    );
+    assert_eq!(
+        translate_android_input(
+            &InputEvent::Key {
+                down: false,
+                usage: HID_RIGHT_SHIFT
+            },
+            1000,
+            2000,
+            &mut state
+        ),
+        None
+    );
+    assert!(!state.shift_held());
+    assert_eq!(
+        translate_android_input(&InputEvent::Key { down: true, usage: 4 }, 1000, 2000, &mut state),
+        Some("input keyevent KEYCODE_A".into())
     );
 }
 

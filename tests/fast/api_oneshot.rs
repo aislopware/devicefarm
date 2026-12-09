@@ -1017,3 +1017,183 @@ async fn agent_drain_undrain_authz_status_queue_and_allocator() {
         .unwrap();
     assert_eq!(allocated.device_id, "android-DRN01");
 }
+
+#[tokio::test]
+async fn agent_device_health_disabled_and_alloc_auto_requires_capability() {
+    let (hub, _) = in_memory_hub(test_hub_config(":memory:".into()), BASE_TS).await;
+
+    let mut no_ad_dev = android_device("NOAD1", "Pixel 8", "14");
+    no_ad_dev.capabilities.agent_device = false;
+    let rx_no_ad = register_fake_agent(
+        &hub,
+        "agent-1",
+        vec![no_ad_dev],
+        Vec::new(),
+        DeviceCapabilities {
+            adb: true,
+            agent_device: false,
+            stream: true,
+            mjpeg: true,
+            screenshot: true,
+        },
+    )
+    .await;
+
+    let ad_dev = android_device("WITHAD1", "Pixel 9", "15");
+    let rx_with_ad = register_fake_agent(
+        &hub,
+        "agent-2",
+        vec![ad_dev],
+        Vec::new(),
+        DeviceCapabilities {
+            adb: true,
+            agent_device: true,
+            stream: true,
+            mjpeg: true,
+            screenshot: true,
+        },
+    )
+    .await;
+
+    let _a1 = spawn_auto_ready_agent(hub.clone(), rx_no_ad, None);
+    let _a2 = spawn_auto_ready_agent(hub.clone(), rx_with_ad, None);
+    let app = api::router(hub.clone());
+
+    // 1. Unconstrained request with agent_device: true automatically skips agent-1 (no agent-device)
+    //    and allocates android-WITHAD1 on agent-2.
+    let leased_ad = app
+        .clone()
+        .oneshot(with_bearer(
+            make_json_req(
+                Method::POST,
+                "/v1/leases",
+                loopback_peer(),
+                false,
+                &json!({ "platform": "android", "agent_device": true }),
+            ),
+            ADMIN_TOKEN,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(leased_ad.status(), StatusCode::OK);
+    let leased_ad_json = body_json(leased_ad).await;
+    assert_eq!(leased_ad_json["device_id"], "android-WITHAD1");
+    let ad_lease_id = leased_ad_json["id"].as_str().unwrap().to_string();
+
+    // Active lease with agent_device_token -> GET /v1/leases/{id}/agent-device/health returns 200 OK.
+    let h_ok = app
+        .clone()
+        .oneshot(make_req(
+            Method::GET,
+            &format!("/v1/leases/{ad_lease_id}/agent-device/health"),
+            loopback_peer(),
+            false,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(h_ok.status(), StatusCode::OK);
+    assert_eq!(body_json(h_ok).await["ok"], true);
+
+    // 2. While android-WITHAD1 is busy, queuing another unconstrained agent_device: true request
+    //    reports "missing capability agent-device" for android-NOAD1 in /v1/queue.
+    let hub_q = hub.clone();
+    let waiter = tokio::spawn(async move {
+        let p = crate::common::test_principal("token:ci", farm::hub::identity::Kind::Token, false);
+        hub_q
+            .allocate(
+                &p,
+                farm::proto::LeaseRequest {
+                    platform: Some("android".into()),
+                    agent_device: true,
+                    wait: Some(15),
+                    ..Default::default()
+                },
+            )
+            .await
+    });
+    for _ in 0..32 {
+        if hub.queue_len().await == 1 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    let q_json = body_json(
+        app.clone()
+            .oneshot(with_bearer(
+                make_req(Method::GET, "/v1/queue", loopback_peer(), false),
+                ADMIN_TOKEN,
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let reasons = q_json["waiting"][0]["reasons"].as_array().unwrap();
+    assert!(
+        reasons
+            .iter()
+            .any(|r| r.as_str() == Some("android-NOAD1: missing capability agent-device")),
+        "expected missing capability agent-device reason, got {reasons:?}"
+    );
+    waiter.abort();
+
+    // 3. Lease created with agent_device: false on android-NOAD1 -> /agent-device/health returns 400 AGENT_DEVICE_DISABLED.
+    let leased_no_ad = app
+        .clone()
+        .oneshot(with_bearer(
+            make_json_req(
+                Method::POST,
+                "/v1/leases",
+                loopback_peer(),
+                false,
+                &json!({ "platform": "android", "device": "android-NOAD1", "agent_device": false }),
+            ),
+            ADMIN_TOKEN,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(leased_no_ad.status(), StatusCode::OK);
+    let no_ad_id = body_json(leased_no_ad).await["id"].as_str().unwrap().to_string();
+
+    let h_dis = app
+        .clone()
+        .oneshot(make_req(
+            Method::GET,
+            &format!("/v1/leases/{no_ad_id}/agent-device/health"),
+            loopback_peer(),
+            false,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(h_dis.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(h_dis).await["code"], "AGENT_DEVICE_DISABLED");
+
+    // 4. Targeting a specific device explicitly still allows reaching prepare even when agent_device: true.
+    let _ = app
+        .clone()
+        .oneshot(with_bearer(
+            make_req(
+                Method::DELETE,
+                &format!("/v1/leases/{no_ad_id}"),
+                loopback_peer(),
+                false,
+            ),
+            ADMIN_TOKEN,
+        ))
+        .await
+        .unwrap();
+    let explicit = app
+        .oneshot(with_bearer(
+            make_json_req(
+                Method::POST,
+                "/v1/leases",
+                loopback_peer(),
+                false,
+                &json!({ "device": "android-NOAD1", "agent_device": true }),
+            ),
+            ADMIN_TOKEN,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(explicit.status(), StatusCode::OK);
+    assert_eq!(body_json(explicit).await["device_id"], "android-NOAD1");
+}

@@ -324,6 +324,12 @@ fn refusal_reason(
             return Some(format!("missing image_tag {tag}"));
         }
     }
+    if req.agent_device && req.device.is_none() {
+        let caps = Hub::effective_capabilities(d, agent_caps);
+        if !caps.agent_device {
+            return Some("missing capability agent-device".into());
+        }
+    }
     if !req.requires.is_empty() {
         let caps = Hub::effective_capabilities(d, agent_caps);
         for need in &req.requires {

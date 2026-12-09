@@ -299,6 +299,23 @@ pub fn parse_avd_config_ini(ini: &str) -> (String, String, Option<String>) {
     (model, api, tag)
 }
 
+/// Extract `"WxH"` display resolution from `hw.lcd.width` / `hw.lcd.height` in an AVD `config.ini`.
+pub fn parse_avd_screen_size(ini: &str) -> Option<String> {
+    let mut w: Option<u32> = None;
+    let mut h: Option<u32> = None;
+    for line in ini.lines() {
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        match k.trim() {
+            "hw.lcd.width" => w = v.trim().parse::<u32>().ok().filter(|&n| n > 0),
+            "hw.lcd.height" => h = v.trim().parse::<u32>().ok().filter(|&n| n > 0),
+            _ => {}
+        }
+    }
+    Some(format!("{}x{}", w?, h?))
+}
+
 /// Discover installed Android SDK system images under `<sdk_root>/system-images`.
 pub fn scan_system_images(sdk_root: &Path, agent_id: &str) -> Vec<CatalogTemplate> {
     let mut out = Vec::new();
@@ -584,11 +601,15 @@ impl AndroidEmu {
             .map(str::to_string)
     }
 
-    fn read_avd_facts(&self, avd_name: &str) -> (String, String, Option<String>) {
+    fn read_avd_facts(&self, avd_name: &str) -> (String, String, Option<String>, Option<String>) {
         let ini_path = self.avd_home().join(format!("{avd_name}.avd")).join("config.ini");
         std::fs::read_to_string(ini_path).ok().map_or_else(
-            || (avd_name.to_string(), String::new(), None),
-            |s| parse_avd_config_ini(&s),
+            || (avd_name.to_string(), String::new(), None, None),
+            |s| {
+                let (m, a, t) = parse_avd_config_ini(&s);
+                let screen = parse_avd_screen_size(&s);
+                (m, a, t, screen)
+            },
         )
     }
 
@@ -626,12 +647,15 @@ impl AndroidEmu {
                     "device" => (DeviceState::Ready, None),
                     other => (DeviceState::Unavailable, Some(other.to_string())),
                 };
-                let (mut model, mut os_version, image_tag) = self.read_avd_facts(&avd);
+                let (mut model, mut os_version, image_tag, screen) = self.read_avd_facts(&avd);
                 let mut props = BTreeMap::new();
                 props.insert("avd".into(), avd.clone());
                 props.insert("adb_server_port".into(), port.to_string());
                 if let Some(tag) = &image_tag {
                     props.insert("image_tag".into(), tag.clone());
+                }
+                if let Some(sz) = screen {
+                    props.insert("screen".into(), sz);
                 }
                 if state == DeviceState::Ready
                     && let Ok(out) = self
@@ -695,13 +719,16 @@ impl AndroidEmu {
                     continue;
                 }
                 seen_avds.insert(avd.clone());
-                let (mut model, os_version, image_tag) = self.read_avd_facts(&avd);
+                let (mut model, os_version, image_tag, screen) = self.read_avd_facts(&avd);
                 if model.is_empty() {
                     model.clone_from(&avd);
                 }
                 let mut props = BTreeMap::new();
                 props.insert("avd".into(), avd.clone());
                 props.insert("adb_server_port".into(), self.cfg.adb_server_port.to_string());
+                if let Some(sz) = screen {
+                    props.insert("screen".into(), sz);
+                }
                 let mut tags = vec!["emulator".to_string()];
                 if let Some(tag) = image_tag {
                     props.insert("image_tag".into(), tag.clone());
