@@ -270,6 +270,7 @@ pub fn test_hub_config(db: String) -> HubConfig {
             },
         ],
         proxy_listen: None,
+        metrics_listen: None,
         tailnet_only: false,
         victorialogs: None,
         releases: None,
@@ -311,6 +312,7 @@ pub async fn register_fake_agent(
             conn_id,
             drained,
             drain_note,
+            host_health: None,
         },
     );
     let now = hub.now();

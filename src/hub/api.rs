@@ -756,8 +756,17 @@ async fn create_and_prepare_lease(hub: &Arc<Hub>, p: &Principal, req: LeaseReque
     };
     hub.pending_ready.lock().await.remove(&lease.id);
     guard.disarm();
+    let dev_meta = hub
+        .devices
+        .read()
+        .await
+        .get(&lease.device_id)
+        .map(|d| (d.agent.clone(), d.info.platform, d.info.kind));
     match outcome {
         Ok(tok) => {
+            if let Some((_, platform, kind)) = dev_meta {
+                hub.metrics.record_lease_created(platform, kind);
+            }
             if tok.is_some() {
                 let _ = sqlx::query("UPDATE leases SET agent_device_token = ? WHERE id = ?")
                     .bind(&tok)
@@ -773,6 +782,9 @@ async fn create_and_prepare_lease(hub: &Arc<Hub>, p: &Principal, req: LeaseReque
             Ok(hub.lease(&lease.id).await.unwrap_or(lease))
         }
         Err(e) => {
+            if let Some((agent, platform, kind)) = dev_meta {
+                hub.metrics.record_prepare_failure(&agent, platform, kind);
+            }
             let _ = hub.end_lease(&lease, "prepare-failed", None, false).await;
             Err(err(
                 StatusCode::BAD_GATEWAY,
@@ -1277,6 +1289,7 @@ async fn proxy_agent_device(
         false
     };
     if !lease_token_ok && !handover_ok {
+        hub.metrics.record_auth_denied("agent_device");
         if super::adbports::first_denial(&peer.ip().to_string(), &format!("ad:{id}")) {
             hub.audit_sys(
                 "agent_device.denied",
@@ -1952,6 +1965,7 @@ mod tests {
                 },
             ],
             proxy_listen: None,
+            metrics_listen: None,
             tailnet_only: true,
             victorialogs: None,
             releases: None,
@@ -1984,6 +1998,7 @@ mod tests {
                 conn_id: hub.next_conn.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                 drained,
                 drain_note,
+                host_health: None,
             },
         );
         let now_ts = hub.now();

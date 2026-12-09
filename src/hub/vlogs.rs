@@ -145,6 +145,7 @@ impl Hub {
         .bind(last)
         .execute(&self.db)
         .await?;
+        self.metrics.record_vlogs_shipped(rows.len() as u64, self.now());
         Ok(rows.len())
     }
 
@@ -186,6 +187,7 @@ impl Hub {
                         }
                     }
                     Err(e) => {
+                        hub.metrics.record_vlogs_error();
                         tracing::warn!("victorialogs: {e:#}; retry in {backoff}s");
                         tokio::time::sleep(Duration::from_secs(backoff)).await;
                         backoff = (backoff * 2).min(300);

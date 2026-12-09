@@ -369,6 +369,7 @@ pub async fn serve_embedded(port: Option<u16>, data_dir: Option<PathBuf>) -> Res
             max_minutes: Some(1440),
         }],
         proxy_listen: None,
+        metrics_listen: None,
         tailnet_only: true,
         victorialogs: None,
         releases: None,
@@ -411,6 +412,7 @@ pub async fn serve_embedded(port: Option<u16>, data_dir: Option<PathBuf>) -> Res
         agent_device: auto_agent_device_config(&paths),
         capacity: CapacityConfig::default(),
         tags: vec!["local".into()],
+        health_disk_paths: Vec::new(),
     };
 
     let my_pid = std::process::id();

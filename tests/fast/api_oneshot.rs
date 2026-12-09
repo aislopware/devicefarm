@@ -1197,3 +1197,146 @@ async fn agent_device_health_disabled_and_alloc_auto_requires_capability() {
     assert_eq!(explicit.status(), StatusCode::OK);
     assert_eq!(body_json(explicit).await["device_id"], "android-NOAD1");
 }
+
+#[tokio::test]
+async fn prometheus_metrics_render_hub_agents_devices_leases_and_vlogs() {
+    let mut cfg = test_hub_config(":memory:".into());
+    cfg.victorialogs = Some(farm::hub::vlogs::VlogsConfig {
+        url: "https://obs-ingest.example.com".into(),
+        user: "devicefarm".into(),
+        password_file: "/nonexistent".into(),
+        app: "devicefarm".into(),
+        grafana: None,
+        batch: 100,
+    });
+    let (hub, clock) = in_memory_hub(cfg, BASE_TS).await;
+    clock.advance(42);
+
+    let mut phone = android_device("MET01", "SM-G980F", "16");
+    phone.props.insert("battery".into(), "87".into());
+    let mut vphone = farm::proto::DeviceInfo {
+        id: "ios-vphone-1".into(),
+        platform: Platform::Ios,
+        kind: farm::proto::DeviceKind::Virtual,
+        driver: Some(DriverKind::Vphone),
+        serial: "vphone-1".into(),
+        model: "iPhone17,3".into(),
+        name: "vphone-1".into(),
+        os_version: "26.5".into(),
+        class: Some("phone".into()),
+        state: DeviceState::Stopped,
+        detail: None,
+        tags: vec!["vphone".into()],
+        capabilities: DeviceCapabilities::default(),
+        props: std::collections::BTreeMap::new(),
+    };
+    vphone.props.insert("running".into(), "false".into());
+
+    let rx = register_fake_agent(
+        &hub,
+        "agent-1",
+        vec![phone, vphone],
+        Vec::new(),
+        DeviceCapabilities::default(),
+    )
+    .await;
+    // Attach host health to agent-1; agent-2 stays configured but disconnected.
+    if let Some(conn) = hub.agents.lock().await.get_mut("agent-1") {
+        conn.host_health = Some(farm::proto::HostHealth {
+            memory_total_bytes: Some(32 * 1024 * 1024 * 1024),
+            memory_available_bytes: Some(16 * 1024 * 1024 * 1024),
+            memory_pressure: 1,
+            disks: vec![farm::proto::HostDisk {
+                path: "/".into(),
+                total_bytes: 500 * 1024 * 1024 * 1024,
+                available_bytes: 60 * 1024 * 1024 * 1024,
+            }],
+        });
+    }
+    spawn_auto_ready_agent(hub.clone(), rx, None);
+
+    // Create one active lease so leased/created counters are non-zero.
+    let api_app = api::router(hub.clone());
+    let create = api_app
+        .oneshot(with_bearer(
+            make_json_req(
+                Method::POST,
+                "/v1/leases",
+                loopback_peer(),
+                false,
+                &json!({ "device": "android-MET01" }),
+            ),
+            ADMIN_TOKEN,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(create.status(), StatusCode::OK);
+
+    hub.metrics.record_vlogs_shipped(12, BASE_TS + 40);
+    hub.metrics.record_vlogs_error();
+    hub.metrics.record_auth_denied("adb");
+    hub.metrics
+        .record_prepare_failure("agent-1", Platform::Ios, farm::proto::DeviceKind::Virtual);
+
+    let metrics_app = farm::hub::metrics::router(hub.clone());
+    let health_resp = metrics_app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method(Method::GET)
+                .uri("/healthz")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(health_resp.status(), StatusCode::OK);
+
+    let resp = metrics_app
+        .oneshot(
+            axum::http::Request::builder()
+                .method(Method::GET)
+                .uri("/metrics")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = String::from_utf8(
+        http_body_util::BodyExt::collect(resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+
+    assert!(body.contains("farm_hub_uptime_seconds 42\n"), "body:\n{body}");
+    assert!(body.contains("farm_agent_connected{agent=\"agent-1\"} 1\n"));
+    assert!(body.contains("farm_agent_connected{agent=\"agent-2\"} 0\n"));
+    assert!(body.contains("farm_agent_host_memory_pressure{agent=\"agent-1\"} 1\n"));
+    assert!(body.contains("farm_agent_host_disk_available_bytes{agent=\"agent-1\",path=\"/\"} 64424509440\n"));
+    assert!(body.contains(
+        "farm_device_online{device_id=\"android-MET01\",agent=\"agent-1\",platform=\"android\",kind=\"real\",driver=\"android-usb\",disabled=\"false\"} 1\n"
+    ));
+    assert!(body.contains(
+        "farm_device_ready{device_id=\"ios-vphone-1\",agent=\"agent-1\",platform=\"ios\",kind=\"virtual\",driver=\"vphone\",disabled=\"false\"} 0\n"
+    ));
+    assert!(body.contains(
+        "farm_device_leased{device_id=\"android-MET01\",agent=\"agent-1\",platform=\"android\",kind=\"real\"} 1\n"
+    ));
+    assert!(body.contains(
+        "farm_device_battery_percent{device_id=\"android-MET01\",agent=\"agent-1\",platform=\"android\",kind=\"real\",disabled=\"false\"} 87\n"
+    ));
+    assert!(body.contains("farm_leases_active{platform=\"android\",kind=\"real\"} 1\n"));
+    assert!(body.contains("farm_leases_created_total{platform=\"android\",kind=\"real\"} 1\n"));
+    assert!(
+        body.contains("farm_lease_prepare_failures_total{agent=\"agent-1\",platform=\"ios\",kind=\"virtual\"} 1\n")
+    );
+    assert!(body.contains("farm_auth_denied_total{kind=\"adb\"} 1\n"));
+    assert!(body.contains("farm_vlogs_enabled 1\n"));
+    assert!(body.contains("farm_vlogs_shipped_total 12\n"));
+    assert!(body.contains("farm_vlogs_errors_total 1\n"));
+    assert!(body.contains(&format!("farm_vlogs_last_success_timestamp_seconds {}\n", BASE_TS + 40)));
+}

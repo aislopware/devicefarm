@@ -189,6 +189,17 @@ pub enum PressureStep {
     NewDevicesPaused,
 }
 
+impl PressureStep {
+    /// Numeric severity for telemetry: `0` = normal, `1` = warn, `2` = critical.
+    pub fn as_u8(self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::WarmingPaused => 1,
+            Self::NewDevicesPaused => 2,
+        }
+    }
+}
+
 /// Single reading of host memory availability and optional OS pressure level.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MemorySample {
@@ -369,13 +380,19 @@ pub fn parse_proc_meminfo(contents: &str) -> Option<(u64, u64)> {
     Some((total.saturating_mul(1024), avail.saturating_mul(1024)))
 }
 
-/// Parse POSIX `df -k <path>` output into available bytes.
-pub fn parse_df_available_bytes(stdout: &str) -> Option<u64> {
+/// Parse POSIX `df -k <path>` output into `(total_bytes, available_bytes)`.
+pub fn parse_df_usage_bytes(stdout: &str) -> Option<(u64, u64)> {
     let data_line = stdout.lines().skip(1).find(|l| !l.trim().is_empty())?;
     let cols: Vec<&str> = data_line.split_whitespace().collect();
     // Standard `df -k`: Filesystem 1024-blocks Used Available Capacity ...
+    let total_kib = cols.get(1)?.parse::<u64>().ok()?;
     let avail_kib = cols.get(3)?.parse::<u64>().ok()?;
-    Some(avail_kib.saturating_mul(1024))
+    Some((total_kib.saturating_mul(1024), avail_kib.saturating_mul(1024)))
+}
+
+/// Parse POSIX `df -k <path>` output into available bytes.
+pub fn parse_df_available_bytes(stdout: &str) -> Option<u64> {
+    parse_df_usage_bytes(stdout).map(|(_, avail)| avail)
 }
 
 /// Sample host memory using `runner` (macOS `sysctl` + `memory_pressure`) or `/proc/meminfo` on Linux.
@@ -418,8 +435,8 @@ pub async fn sample_host_memory(runner: &dyn CommandRunner) -> Option<MemorySamp
     })
 }
 
-/// Query free disk bytes on the filesystem containing `path` via `df -k`.
-pub async fn free_disk_bytes(runner: &dyn CommandRunner, path: &Path) -> Option<u64> {
+/// Query `(total_bytes, available_bytes)` on the filesystem containing `path` via `df -k`.
+pub async fn disk_usage_bytes(runner: &dyn CommandRunner, path: &Path) -> Option<(u64, u64)> {
     let out = runner
         .run(
             CommandSpec::new("df")
@@ -431,7 +448,12 @@ pub async fn free_disk_bytes(runner: &dyn CommandRunner, path: &Path) -> Option<
     if !out.success() {
         return None;
     }
-    parse_df_available_bytes(&out.stdout_str())
+    parse_df_usage_bytes(&out.stdout_str())
+}
+
+/// Query free disk bytes on the filesystem containing `path` via `df -k`.
+pub async fn free_disk_bytes(runner: &dyn CommandRunner, path: &Path) -> Option<u64> {
+    disk_usage_bytes(runner, path).await.map(|(_, avail)| avail)
 }
 
 /// Decision produced by [`LeaseHealthTracker::observe`] for one leased virtual device.

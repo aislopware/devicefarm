@@ -1288,3 +1288,52 @@ fn farm_client_normalizes_lease_access_and_handover_urls() {
         Some("wss://farm.example.ts.net/v1/leases/l1/input")
     );
 }
+
+#[test]
+fn parse_df_usage_bytes_macos_and_linux() {
+    let mac = "\
+Filesystem     1024-blocks      Used Available Capacity iused      ifree %iused  Mounted on
+/dev/disk3s1s1   482797652  13434688  55923676    20%  486811  559236760    0%   /
+";
+    assert_eq!(
+        farm::agent::health::parse_df_usage_bytes(mac),
+        Some((482_797_652 * 1024, 55_923_676 * 1024))
+    );
+
+    let linux = "\
+Filesystem                        1K-blocks    Used Available Use% Mounted on
+/dev/mapper/ubuntu--vg-ubuntu--lv  53788992 8033276  42990916  16% /
+";
+    assert_eq!(
+        farm::agent::health::parse_df_usage_bytes(linux),
+        Some((53_788_992 * 1024, 42_990_916 * 1024))
+    );
+}
+
+#[test]
+fn agent_msg_host_health_roundtrip() {
+    let msg = farm::proto::AgentMsg::HostHealth {
+        health: farm::proto::HostHealth {
+            memory_total_bytes: Some(34_359_738_368),
+            memory_available_bytes: Some(17_179_869_184),
+            memory_pressure: 1,
+            disks: vec![farm::proto::HostDisk {
+                path: "/Volumes/CIStore".into(),
+                total_bytes: 1_000_000_000_000,
+                available_bytes: 240_000_000_000,
+            }],
+        },
+    };
+    let json = serde_json::to_string(&msg).unwrap();
+    assert!(json.contains("\"type\":\"host_health\""));
+    let parsed: farm::proto::AgentMsg = serde_json::from_str(&json).unwrap();
+    match parsed {
+        farm::proto::AgentMsg::HostHealth { health } => {
+            assert_eq!(health.memory_total_bytes, Some(34_359_738_368));
+            assert_eq!(health.memory_pressure, 1);
+            assert_eq!(health.disks.len(), 1);
+            assert_eq!(health.disks[0].path, "/Volumes/CIStore");
+        }
+        other => panic!("unexpected variant: {other:?}"),
+    }
+}

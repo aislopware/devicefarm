@@ -21,6 +21,7 @@ HubConfig {
     agents: [],
     tokens: [],
     proxy_listen: None,
+    metrics_listen: None,
     tailnet_only: false,
     victorialogs: None,
     releases: None,

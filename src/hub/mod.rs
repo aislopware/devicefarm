@@ -6,6 +6,7 @@ pub mod agents;
 pub mod alloc;
 pub mod api;
 pub mod identity;
+pub mod metrics;
 pub mod proxyproto;
 pub mod releases;
 pub mod stats;
@@ -78,6 +79,10 @@ pub struct HubConfig {
     pub tokens: Vec<TokenCred>,
     /// A loopback address for `tailscale serve` to forward HTTPS to, with PROXY protocol v2.
     pub proxy_listen: Option<String>,
+    /// Optional address for a dedicated Prometheus `/metrics` (and `/healthz`) HTTP listener,
+    /// e.g. `"127.0.0.1:9180"`. Bypasses the tailnet/auth gate; bind loopback or a private interface.
+    #[serde(default)]
+    pub metrics_listen: Option<String>,
     /// Serve only loopback and tailnet peers (API and adb ports); drop everyone else.
     #[serde(default)]
     pub tailnet_only: bool,
@@ -220,6 +225,7 @@ pub struct AgentConn {
     pub conn_id: u64,
     pub drained: bool,
     pub drain_note: Option<String>,
+    pub host_health: Option<crate::proto::HostHealth>,
 }
 
 pub struct Waiter {
@@ -298,6 +304,10 @@ pub struct Hub {
     pub unified_sessions: Mutex<HashMap<String, String>>,
     /// Woken on every audit entry (the VictoriaLogs shipper waits on it).
     pub audit_added: tokio::sync::Notify,
+    /// Unix timestamp when this hub process started.
+    pub started_at: i64,
+    /// Process-lifetime metrics counters exposed on `/metrics`.
+    pub metrics: Arc<metrics::HubMetrics>,
 }
 
 pub async fn run(config_path: &str) -> Result<()> {
@@ -345,6 +355,18 @@ pub async fn serve(cfg: HubConfig, listener: tokio::net::TcpListener) -> Result<
             }
         });
     }
+    if let Some(addr) = &cfg.metrics_listen {
+        let l = tokio::net::TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("bind metrics_listen {addr}"))?;
+        tracing::info!("metrics listening on {addr}");
+        let app = metrics::router(hub.clone());
+        tokio::spawn(async move {
+            if let Err(e) = axum::serve(l, app).await {
+                tracing::error!("metrics listener: {e}");
+            }
+        });
+    }
     tracing::info!("hub listening on {}", cfg.listen);
     let direct_app = base_app.layer(axum::Extension(ViaProxy(false)));
     axum::serve(listener, direct_app.into_make_service_with_connect_info::<SocketAddr>()).await?;
@@ -387,6 +409,7 @@ impl Hub {
         sqlx::migrate!("./migrations").run(&db).await?;
 
         let (events, _) = broadcast::channel(256);
+        let started_at = clock.now_unix();
         let hub = Arc::new(Self {
             cfg,
             db,
@@ -410,6 +433,8 @@ impl Hub {
             lease_stream_cancels: Mutex::default(),
             unified_sessions: Mutex::default(),
             audit_added: tokio::sync::Notify::new(),
+            started_at,
+            metrics: Arc::new(metrics::HubMetrics::default()),
         });
         hub.load_devices().await?;
         hub.audit_sys(
@@ -700,6 +725,7 @@ impl Hub {
         if res.rows_affected() == 0 {
             return Ok(()); // already ended
         }
+        self.metrics.record_lease_ended(reason);
         sqlx::query(
             "INSERT INTO affinity (principal, device_id, last_used, uses, seconds) VALUES (?,?,?,1,?)
              ON CONFLICT(principal, device_id) DO UPDATE SET last_used = excluded.last_used,

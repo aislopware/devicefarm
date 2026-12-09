@@ -283,6 +283,28 @@ pub struct LeaseOptions {
     pub requester: Option<String>,
 }
 
+/// Free and total space on one monitored filesystem mount of an agent host.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HostDisk {
+    pub path: String,
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+}
+
+/// Periodic host resource telemetry reported by an agent.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HostHealth {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_total_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_available_bytes: Option<u64>,
+    /// `0` = normal, `1` = warming paused (warn), `2` = new devices paused (critical).
+    #[serde(default)]
+    pub memory_pressure: u8,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disks: Vec<HostDisk>,
+}
+
 /// Agent -> hub, JSON text frames on the control WebSocket.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -316,6 +338,11 @@ pub enum AgentMsg {
     Log {
         device_id: Option<String>,
         message: String,
+    },
+    /// Periodic host memory/disk telemetry from an agent.
+    HostHealth {
+        #[serde(flatten)]
+        health: HostHealth,
     },
 }
 

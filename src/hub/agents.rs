@@ -105,6 +105,7 @@ impl Hub {
                             conn_id,
                             drained,
                             drain_note,
+                            host_health: None,
                         },
                     );
                     registered = true;
@@ -167,8 +168,13 @@ impl Hub {
                 AgentMsg::Log { device_id, message } => {
                     tracing::info!(agent = %agent_id, device = ?device_id, "{message}");
                 }
-                // Inventory before Hello: ignore until the agent introduces itself.
-                AgentMsg::Inventory { .. } => {}
+                AgentMsg::HostHealth { health } if registered => {
+                    if let Some(conn) = self.agents.lock().await.get_mut(&agent_id) {
+                        conn.host_health = Some(health);
+                    }
+                }
+                // Inventory / HostHealth before Hello: ignore until the agent introduces itself.
+                AgentMsg::Inventory { .. } | AgentMsg::HostHealth { .. } => {}
             }
         }
         writer.abort();

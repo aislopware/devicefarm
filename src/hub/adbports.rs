@@ -70,6 +70,7 @@ impl Hub {
         let p = match super::adb_principal(who, lease.as_ref(), peer.ip()) {
             Ok(p) => p,
             Err(e) => {
+                self.metrics.record_auth_denied("adb");
                 if first_denial(&peer.ip().to_string(), &device_id) {
                     self.audit_sys("adb.denied", Some(&device_id), None, Some(format!("{peer}: {e}")))
                         .await;
@@ -78,6 +79,7 @@ impl Hub {
             }
         };
         let Some(lease) = lease else {
+            self.metrics.record_auth_denied("adb");
             if first_denial(&p.name, &device_id) {
                 self.audit(&p, "adb.denied", Some(&device_id), None, Some("no active lease".into()))
                     .await;
@@ -85,6 +87,7 @@ impl Hub {
             return;
         };
         if !self.may_use(&lease, &p) {
+            self.metrics.record_auth_denied("adb");
             if first_denial(&p.name, &device_id) {
                 self.audit(
                     &p,

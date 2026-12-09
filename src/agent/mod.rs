@@ -15,6 +15,7 @@ pub mod runner;
 pub mod stream;
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -28,8 +29,8 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
 
 use crate::proto::{
-    AgentMsg, CatalogTemplate, DeviceCapabilities, DeviceInfo, DeviceKind, DriverKind, HubMsg, LeaseOptions, Platform,
-    StreamKind,
+    AgentMsg, CatalogTemplate, DeviceCapabilities, DeviceInfo, DeviceKind, DriverKind, HostDisk, HostHealth, HubMsg,
+    LeaseOptions, Platform, StreamKind,
 };
 
 #[derive(Debug, Deserialize, Clone)]
@@ -58,6 +59,9 @@ pub struct AgentConfig {
     /// Optional tags appended to every device reported by this agent.
     #[serde(default)]
     pub tags: Vec<String>,
+    /// Filesystem paths monitored for host disk telemetry (defaults to `["/"]`).
+    #[serde(default)]
+    pub health_disk_paths: Vec<String>,
 }
 
 pub struct Agent {
@@ -82,6 +86,8 @@ pub struct Agent {
     pressure_tracker: Mutex<health::MemoryPressureTracker>,
     /// Cached `(width, height)` probed from captured frames for devices without `props["screen"]`.
     screen_dims: Mutex<HashMap<String, (u32, u32)>>,
+    /// Most recent host resource snapshot reported to the hub.
+    host_health: Mutex<Option<HostHealth>>,
 }
 
 fn effective_driver(d: &DeviceInfo) -> DriverKind {
@@ -192,6 +198,7 @@ async fn run_inner(cfg: AgentConfig, cmd_runner: Arc<dyn runner::CommandRunner>,
         health_tracker: Mutex::default(),
         pressure_tracker: Mutex::default(),
         screen_dims: Mutex::default(),
+        host_health: Mutex::default(),
     });
 
     if let Some(ad) = &agent.ad {
@@ -226,9 +233,10 @@ async fn run_inner(cfg: AgentConfig, cmd_runner: Arc<dyn runner::CommandRunner>,
     let health_agent = agent.clone();
     tokio::spawn(async move {
         let mut last_step = health::PressureStep::None;
+        let mut last_sent: Option<Instant> = None;
         loop {
             tokio::time::sleep(Duration::from_secs(10)).await;
-            health_agent.check_health(&mut last_step).await;
+            health_agent.check_health(&mut last_step, &mut last_sent).await;
         }
     });
 
@@ -272,14 +280,45 @@ impl Agent {
             .await;
     }
 
-    async fn check_health(&self, last_step: &mut health::PressureStep) {
-        if let Some(sample) = health::sample_host_memory(&*self.runner).await {
+    async fn sample_disks(&self) -> Vec<HostDisk> {
+        let paths: Vec<&str> = if self.cfg.health_disk_paths.is_empty() {
+            vec!["/"]
+        } else {
+            self.cfg.health_disk_paths.iter().map(String::as_str).collect()
+        };
+        let mut disks = Vec::with_capacity(paths.len());
+        for p in paths {
+            if let Some((total_bytes, available_bytes)) = health::disk_usage_bytes(&*self.runner, Path::new(p)).await {
+                disks.push(HostDisk {
+                    path: p.to_string(),
+                    total_bytes,
+                    available_bytes,
+                });
+            }
+        }
+        disks
+    }
+
+    async fn collect_host_health(&self, mem: Option<health::MemorySample>, step: health::PressureStep) -> HostHealth {
+        HostHealth {
+            memory_total_bytes: mem.map(|m| m.total_bytes),
+            memory_available_bytes: mem.map(|m| m.available_bytes),
+            memory_pressure: step.as_u8(),
+            disks: self.sample_disks().await,
+        }
+    }
+
+    async fn check_health(&self, last_step: &mut health::PressureStep, last_sent: &mut Option<Instant>) {
+        let sample = health::sample_host_memory(&*self.runner).await;
+        let mut step_changed = false;
+        if let Some(sample) = sample {
             let step = {
                 let mut tracker = self.pressure_tracker.lock().await;
                 tracker.observe(sample, crate::util::now())
             };
             if step != *last_step {
                 *last_step = step;
+                step_changed = true;
                 let msg = format!(
                     "host memory pressure transitioned to {step:?} ({}% available)",
                     sample.available_percent()
@@ -295,6 +334,13 @@ impl Agent {
                     health::PressureStep::NewDevicesPaused => "error",
                 };
                 self.log_hub(level, msg).await;
+            }
+        }
+        if step_changed || last_sent.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
+            let health = self.collect_host_health(sample, *last_step).await;
+            *self.host_health.lock().await = Some(health.clone());
+            if self.send(AgentMsg::HostHealth { health }).await {
+                *last_sent = Some(Instant::now());
             }
         }
 
@@ -479,6 +525,18 @@ impl Agent {
             }
         });
         tx.send(AgentMsg::Inventory { devices, catalog }).await?;
+        let initial_health = {
+            let cached = self.host_health.lock().await.clone();
+            if let Some(h) = cached {
+                h
+            } else {
+                let mem = health::sample_host_memory(&*self.runner).await;
+                let h = self.collect_host_health(mem, health::PressureStep::None).await;
+                *self.host_health.lock().await = Some(h.clone());
+                h
+            }
+        };
+        tx.send(AgentMsg::HostHealth { health: initial_health }).await?;
 
         while let Ok(Some(msg)) = tokio::time::timeout(Duration::from_secs(90), stream.next()).await {
             let text = match msg? {
