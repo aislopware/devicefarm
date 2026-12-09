@@ -51,18 +51,14 @@ async fn cli_json_commands_semantic_exit_codes_and_farm_run() {
     assert_eq!(code, 2, "bare non-TTY farm should exit 2, stderr={stderr}");
     assert!(stderr.contains("Usage:"));
 
-    // 2. `farm instructions --json` & `farm setup --dry-run --json` work without a hub.
-    let (c_ins, out_ins, _) = run_cli(None, None, home.path(), &["instructions", "--json"]).await;
-    assert_eq!(c_ins, 0);
-    let ins: Value = serde_json::from_str(&out_ins).unwrap();
-    assert_eq!(ins["mcp_tools"].as_array().unwrap().len(), 18);
-
+    // 2. `farm setup --dry-run --json` works without a hub and registers MCP only (no SKILL.md).
     let (c_set, out_set, _) = run_cli(None, None, home.path(), &["setup", "--dry-run", "--json"]).await;
     assert_eq!(c_set, 0);
     let setup_arr: Value = serde_json::from_str(&out_set).unwrap();
     let setup_list = setup_arr.as_array().unwrap();
     assert_eq!(setup_list.len(), 4);
     assert!(setup_list.iter().any(|r| r["target"] == "antigravity"));
+    assert!(setup_list.iter().all(|r| r.get("skill_path").is_none()));
     let codex_row = setup_list.iter().find(|r| r["target"] == "codex").unwrap();
     assert!(
         codex_row["mcp_snippet_text"]
@@ -265,22 +261,7 @@ async fn cli_mcp_stdio_roundtrip_and_auto_release_on_eof() {
     assert_eq!(init["result"]["protocolVersion"], "2025-11-25");
 
     let tools = write_req(json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}})).await;
-    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 18);
-
-    // Live resource read (`farm://devices`) + prompts/list.
-    let res_devs = write_req(json!({
-        "jsonrpc":"2.0","id":21,"method":"resources/read",
-        "params":{"uri":"farm://devices"}
-    }))
-    .await;
-    assert!(
-        res_devs["result"]["contents"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("android-MCP01")
-    );
-    let prompts = write_req(json!({"jsonrpc":"2.0","id":22,"method":"prompts/list","params":{}})).await;
-    assert_eq!(prompts["result"]["prompts"].as_array().unwrap().len(), 3);
+    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 6);
 
     let listed = write_req(json!({
         "jsonrpc":"2.0","id":3,"method":"tools/call",
@@ -307,42 +288,23 @@ async fn cli_mcp_stdio_roundtrip_and_auto_release_on_eof() {
         .unwrap()
         .to_string();
 
-    // `device_logs` + direct HTTP `agent_device` RPC (zero local CLI needed!).
-    let logs = write_req(json!({
-        "jsonrpc":"2.0","id":41,"method":"tools/call",
-        "params":{"name":"device_logs","arguments":{"lease_id":lid1,"lines":15,"filter":"Fake"}}
-    }))
-    .await;
-    assert_eq!(logs["result"]["isError"], false);
-    assert!(
-        logs["result"]["structuredContent"]["logs"]
-            .as_str()
-            .unwrap()
-            .contains("lines=15")
-    );
-
+    // Direct HTTP `agent_device` RPC & `screenshot_device` default cleanly to the single held lease!
     let ad_rpc = write_req(json!({
         "jsonrpc":"2.0","id":42,"method":"tools/call",
-        "params":{"name":"agent_device","arguments":{"lease_id":lid1,"command":"snapshot"}}
+        "params":{"name":"agent_device","arguments":{"command":"snapshot"}}
     }))
     .await;
     assert_eq!(ad_rpc["result"]["isError"], false);
+    assert_eq!(ad_rpc["result"]["structuredContent"]["lease_id"], lid1);
 
-    // Atomic `rotate_device` switches cleanly to `android-MCP02`!
-    let rotated = write_req(json!({
+    let shot = write_req(json!({
         "jsonrpc":"2.0","id":43,"method":"tools/call",
-        "params":{"name":"rotate_device","arguments":{"lease_id":lid1}}
+        "params":{"name":"screenshot_device","arguments":{}}
     }))
     .await;
-    assert_eq!(rotated["result"]["isError"], false);
-    assert_eq!(
-        rotated["result"]["structuredContent"]["previous_device_id"],
-        "android-MCP01"
-    );
-    assert_eq!(
-        rotated["result"]["structuredContent"]["lease"]["device_id"],
-        "android-MCP02"
-    );
+    assert_eq!(shot["result"]["isError"], false);
+    assert_eq!(shot["result"]["content"][0]["type"], "image");
+    assert_eq!(shot["result"]["structuredContent"]["lease_id"], lid1);
 
     // Close stdin EOF -> MCP server exits 0 and auto-releases the held lease!
     drop(stdin);

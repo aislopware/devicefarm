@@ -185,8 +185,8 @@ jobs:
   # Writes aislopware/homebrew-tap's Formula/farm.rb from packaging/homebrew/farm.rb.in so
   # `brew install aislopware/tap/farm` installs prebuilt binaries (Intel Macs build from source).
   # Runs after publish: draft release assets cannot be downloaded publicly.
-  # Accepts either HOMEBREW_TAP_TOKEN directly or BETTER_UPDATE_ROBOT (pulling HOMEBREW_TAP_TOKEN
-  # from the vault with `::add-mask::` before any shell expansion).
+  # Accepts HOMEBREW_TAP_DEPLOY_KEY (repo-scoped SSH deploy key, preferred), HOMEBREW_TAP_TOKEN,
+  # or BETTER_UPDATE_ROBOT (pulling HOMEBREW_TAP_TOKEN from the vault with `::add-mask::`).
   homebrew-tap:
     name: Bump aislopware/homebrew-tap
     needs: [version, publish]
@@ -201,6 +201,7 @@ jobs:
 
       - name: Render formula and update aislopware/homebrew-tap
         env:
+          HOMEBREW_TAP_DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           BETTER_UPDATE_ROBOT: ${{ secrets.BETTER_UPDATE_ROBOT }}
           TAG: ${{ needs.version.outputs.tag }}
@@ -213,31 +214,43 @@ jobs:
           FARM_REPO="${GITHUB_REPOSITORY}" packaging/homebrew/render.sh "${TAG}" > "${formula}"
           ruby -c "${formula}"
 
-          token="${HOMEBREW_TAP_TOKEN:-}"
-          if [ -z "${token}" ] && [ -n "${BETTER_UPDATE_ROBOT:-}" ]; then
-            curl -fsSL https://raw.githubusercontent.com/aislopware/better-update/main/install.sh | sh
-            export PATH="$HOME/.local/bin:$PATH"
-            vault="${RUNNER_TEMP}/vault.sh"
-            better-update env pull --environment production --stdout > "${vault}"
-            while IFS= read -r line; do
-              case "${line}" in export\ *) ;; *) continue ;; esac
-              value="${line#*=}"
-              value="${value#\'}"
-              value="${value%\'}"
-              [ -n "${value}" ] && echo "::add-mask::${value}"
-            done < "${vault}"
-            # shellcheck disable=SC1090
-            . "${vault}"
-            rm -f "${vault}"
+          if [ -n "${HOMEBREW_TAP_DEPLOY_KEY:-}" ]; then
+            key_file="${RUNNER_TEMP}/tap_deploy_key"
+            known_hosts="${RUNNER_TEMP}/tap_known_hosts"
+            trap 'rm -f "${key_file}" "${known_hosts}"' EXIT
+            printf '%s\n' "${HOMEBREW_TAP_DEPLOY_KEY}" > "${key_file}"
+            chmod 600 "${key_file}"
+            printf '%s\n' 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "${known_hosts}"
+            export GIT_SSH_COMMAND="ssh -i ${key_file} -o IdentitiesOnly=yes -o UserKnownHostsFile=${known_hosts} -o StrictHostKeyChecking=yes"
+            git clone --depth 1 "git@github.com:aislopware/homebrew-tap.git" tap
+          else
             token="${HOMEBREW_TAP_TOKEN:-}"
+            if [ -z "${token}" ] && [ -n "${BETTER_UPDATE_ROBOT:-}" ]; then
+              curl -fsSL https://raw.githubusercontent.com/aislopware/better-update/main/install.sh | sh
+              export PATH="$HOME/.local/bin:$PATH"
+              vault="${RUNNER_TEMP}/vault.sh"
+              better-update env pull --environment production --stdout > "${vault}"
+              while IFS= read -r line; do
+                case "${line}" in export\ *) ;; *) continue ;; esac
+                value="${line#*=}"
+                value="${value#\'}"
+                value="${value%\'}"
+                [ -n "${value}" ] && echo "::add-mask::${value}"
+              done < "${vault}"
+              # shellcheck disable=SC1090
+              . "${vault}"
+              rm -f "${vault}"
+              token="${HOMEBREW_TAP_TOKEN:-}"
+            fi
+
+            if [ -z "${token}" ]; then
+              echo "::error::Neither HOMEBREW_TAP_DEPLOY_KEY, HOMEBREW_TAP_TOKEN, nor BETTER_UPDATE_ROBOT is configured"
+              exit 1
+            fi
+
+            git clone --depth 1 "https://x-access-token:${token}@github.com/aislopware/homebrew-tap.git" tap
           fi
 
-          if [ -z "${token}" ]; then
-            echo "::error::Neither HOMEBREW_TAP_TOKEN nor BETTER_UPDATE_ROBOT is configured"
-            exit 1
-          fi
-
-          git clone --depth 1 "https://x-access-token:${token}@github.com/aislopware/homebrew-tap.git" tap
           cd tap
           cp "${formula}" Formula/farm.rb
           git add Formula/farm.rb

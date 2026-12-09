@@ -1,4 +1,4 @@
-//! Agent operating instructions (`farm instructions`) and skill/MCP installer (`farm setup`).
+//! Minimal MCP server instructions and MCP config installer (`farm setup`).
 
 use std::path::{Path, PathBuf};
 
@@ -31,204 +31,9 @@ impl SetupTarget {
     }
 }
 
-/// Concise operating instructions for AI coding agents driving mobile devices via `farm`.
-pub fn instructions_markdown() -> &'static str {
-    r#"# Using `farm` for Android & iOS Devices
-
-`farm` manages shared physical phones, iOS Simulators, Android Emulators, and vphones with exclusive leases, sticky device affinity, automatic cleanup, and guarded passthrough wrappers.
-
-## Golden Rules
-1. **Never run raw global `xcrun simctl` or `adb` commands directly** on a shared host (they collide across parallel agents). Always use `farm run`, `farm ad -- ...`, `farm adb -- ...`, `farm simctl -- ...`, or the `farm mcp` tools.
-2. **Prefer `farm run`** for test suites and one-shot commands: it allocates a device, auto-connects bridged Android ADB, exports all env vars, auto-renews the lease while the command runs, and guarantees release + ADB disconnect on exit or `SIGINT`/`SIGTERM`.
-3. **Prefer `farm mcp`** when operating interactively from an MCP-capable agent (Onicode, Claude Code, Codex, Antigravity): exposes 18 annotated tools with `structuredContent`, live `farm://*` resources, prompts, non-blocking concurrent requests, progress notifications, auto-renew, and automatic lease cleanup on EOF.
-4. **Use `--json`** for machine-readable output and semantic exit codes on every command.
-5. **For remote iOS devices (physical iPhones, vphones, or remote simulators)**, use `farm ad -- ...` or the MCP `agent_device` / `install_app` / `open_url` / `device_logs` tools (`simctl` only works on local macOS simulators).
-
-## Common Workflows
-- Multi-hub & profile switching (`--local`, `--profile <name>`, `FARM_PROFILE`, `--hub <url>`, `FARM_HUB`):
-  - `farm join https://farm.example.ts.net --name office`
-  - `farm hubs --probe` (or `farm hub ls --probe`)
-  - `farm use office` / `farm leave` (switch back to local) / `farm leave office --remove`
-  - `farm config show` / `farm config set theme dark`
-- Fleet discovery & inspection:
-  - `farm ls --free --json`
-  - `farm inspect <device-id> --json`
-  - `farm catalog --json`
-  - `farm status --json`
-  - `farm queue --json`
-  - `farm whoami --json`
-- Run a command with an auto-renewed, auto-released lease:
-  - `farm run --platform ios --mode slim --wait 120 -- xcodebuild test ...`
-  - `farm run --platform android --agent-device --wait 120 -- npm run e2e`
-- Acquire and hold a lease manually:
-  - `farm lease --platform ios --os ">=18" --agent-device --json`
-  - `farm lease --platform android --hold --connect` (auto-renews, releases & disconnects on exit)
-  - `farm lease --platform android --exclude <bad-device-id>` (rotate away from a broken device)
-  - `farm env [lease-id]` (exports `FARM_HUB`, `FARM_LEASE`, `FARM_DEVICE`, and device vars)
-- Guarded device actions (lease id defaults to `$FARM_LEASE` or your single active lease):
-  - `farm ad -- snapshot` (guarded `agent-device` CLI with per-lease `--session`/`--state-dir`)
-  - `farm adb -- shell getprop ro.build.version.release` (auto-connects remote TCP ADB bridges)
-  - `farm simctl -- io screenshot screen.png` (local macOS simulators only)
-  - `farm install /path/to/app.apk` (cross-platform `.apk`/`.app`/`.ipa` install)
-  - `farm open https://example.com` (cross-platform URL / deep-link open)
-  - `farm logs -n 200 --filter ERROR` (fetches recent device logs via `GET /v1/leases/{id}/logs`)
-  - `farm screenshot [lease-or-device-id] -o screen.png --json`
-  - `farm release <id>` / `farm release all` / `farm release --run <run-id>`
-- Delegate a single lease safely to a sub-agent:
-  - `farm handover <lease-id> --json` (mints a single-lease scoped Bearer token)
-- Local daemon, baselines, host agents & diagnostics:
-  - `farm daemon status|start|stop|logs`
-  - `farm baseline save|list|rm`
-  - `farm hub init|serve|token|agents|drain|undrain`
-  - `farm agent join|leave|status|install|uninstall`
-  - `farm doctor` (checks local tools + active remote hub & connected agent health; supports `--fix --purge-orphans`)
-
-## MCP Server (`farm mcp`, protocol `2025-11-25`)
-- **Read-only tools:** `list_devices`, `inspect_device`, `lease_status`, `hub_status`, `queue_status`, `whoami`, `screenshot_device`, `device_logs`
-- **Lease & control tools:** `lease_device`, `renew_lease`, `handover_lease`, `rotate_device`, `release_device`, `release_run`, `run_on_device`, `agent_device` (direct HTTP JSON-RPC; zero local `agent-device` CLI required), `install_app`, `open_url`
-- **Live resources:** `farm://instructions`, `farm://devices`, `farm://leases`, `farm://status`, `farm://catalog`, `farm://queue`
-- **Prompts:** `mobile-e2e-workflow`, `visual-qa-loop`, `debug-mobile-crash`
-
-## Exported Environment Variables (`farm run` / `farm env`)
-- `FARM_HUB` — active hub base URL
-- `FARM_LEASE` — active lease id
-- `FARM_DEVICE` — leased device id
-- `ANDROID_SERIAL` — Android target (`host:port` bridge or local serial)
-- `ANDROID_ADB_SERVER_PORT` — isolated ADB port (local non-bridge emulator pool only)
-- `IOS_SIMULATOR_UDID` / `SIMCTL_DEVICE_SET` — leased simulator UDID & local isolated set
-- `AGENT_DEVICE_DAEMON_BASE_URL` / `AGENT_DEVICE_DAEMON_AUTH_TOKEN` — pinned `agent-device` proxy
-
-## Semantic Exit Codes
-- `0`: success
-- `1`: general/internal failure
-- `2`: invalid arguments or missing configuration
-- `10`: device or lease not found (`404`)
-- `11`: no free matching device or lease limit reached (`503`/`429`)
-- `12`: authentication required or invalid token (`401`)
-- `13`: forbidden / insufficient permissions (`403`)
-- `14`: lease ended, lost, or conflicted (`409`/`410`)
-- `16`: hub unreachable / network transport error
-"#
-}
-
-/// Structured machine-readable instructions for `farm instructions --json`.
-pub fn instructions_json() -> Value {
-    json!({
-        "version": env!("CARGO_PKG_VERSION"),
-        "summary": "Use `farm run`, `farm mcp`, `farm ad`, `farm adb`, `farm simctl`, `farm logs`, `farm install`, and `farm open` instead of raw global simctl/adb.",
-        "markdown": instructions_markdown(),
-        "recommended_commands": {
-            "join": "farm join <hub-url> --name <profile>",
-            "use": "farm use <profile|local>",
-            "leave": "farm leave [profile] [--remove]",
-            "hubs": "farm hubs --probe --json",
-            "list": "farm ls --free --json",
-            "inspect": "farm inspect <device> --json",
-            "catalog": "farm catalog --json",
-            "status": "farm status --json",
-            "queue": "farm queue --json",
-            "whoami": "farm whoami --json",
-            "run": "farm run --platform <ios|android> --wait 120 -- <cmd...>",
-            "lease": "farm lease --platform <ios|android> --agent-device --json",
-            "lease_hold": "farm lease --platform <ios|android> --hold --connect",
-            "env": "farm env [lease-id]",
-            "ad": "farm ad [--lease <id>] -- <args...>",
-            "adb": "farm adb [--lease <id>] -- <args...>",
-            "simctl": "farm simctl [--lease <id>] -- <args...>",
-            "logs": "farm logs [--lease <id>] -n 200 [--filter <text>]",
-            "install": "farm install [--lease <id>] <path>",
-            "open": "farm open [--lease <id>] <url>",
-            "screenshot": "farm screenshot [lease-or-device-id] -o screen.png --json",
-            "handover": "farm handover <id> --json",
-            "release": "farm release <id>",
-            "release_run": "farm release --run <run-id>",
-            "baseline": "farm baseline list|save|rm",
-            "daemon": "farm daemon status|start|stop|logs",
-            "hub": "farm hub init|serve|token|agents|drain|undrain",
-            "agent": "farm agent join|leave|status|install|uninstall",
-            "config": "farm config show|path|set|unset",
-            "doctor": "farm doctor --json",
-            "setup": "farm setup --install-mcp",
-            "mcp": "farm mcp"
-        },
-        "env_vars": [
-            "FARM_HUB",
-            "FARM_PROFILE",
-            "FARM_TOKEN",
-            "FARM_LEASE",
-            "FARM_DEVICE",
-            "FARM_AGENT_ID",
-            "FARM_RUN_ID",
-            "ANDROID_SERIAL",
-            "ANDROID_ADB_SERVER_PORT",
-            "IOS_SIMULATOR_UDID",
-            "SIMCTL_DEVICE_SET",
-            "AGENT_DEVICE_DAEMON_BASE_URL",
-            "AGENT_DEVICE_DAEMON_AUTH_TOKEN"
-        ],
-        "exit_codes": {
-            "0": "ok",
-            "1": "error",
-            "2": "invalid_request_or_config",
-            "10": "not_found",
-            "11": "none_free_or_limit_reached",
-            "12": "unauthorized",
-            "13": "forbidden",
-            "14": "lease_ended_or_lost",
-            "16": "transport_error"
-        },
-        "mcp_tools": [
-            "list_devices",
-            "inspect_device",
-            "lease_status",
-            "hub_status",
-            "queue_status",
-            "whoami",
-            "screenshot_device",
-            "device_logs",
-            "lease_device",
-            "renew_lease",
-            "handover_lease",
-            "rotate_device",
-            "release_device",
-            "release_run",
-            "run_on_device",
-            "agent_device",
-            "install_app",
-            "open_url"
-        ],
-        "mcp_resources": [
-            "farm://instructions",
-            "farm://devices",
-            "farm://leases",
-            "farm://status",
-            "farm://catalog",
-            "farm://queue"
-        ],
-        "mcp_prompts": [
-            "mobile-e2e-workflow",
-            "visual-qa-loop",
-            "debug-mobile-crash"
-        ]
-    })
-}
-
-/// Complete `SKILL.md` document installed by `farm setup`.
-pub fn skill_markdown() -> String {
-    format!(
-        "---\nname: farm\ndescription: Lease and control Android and iOS physical phones, simulators, emulators, and vphones safely via farm CLI or MCP.\n---\n\n{}",
-        instructions_markdown()
-    )
-}
-
-/// Resolve the skill file path for `target` under `home`.
-pub fn skill_path_for(target: SetupTarget, home: &Path) -> PathBuf {
-    match target {
-        SetupTarget::Onicode => home.join(".onicode").join("skills").join("farm").join("SKILL.md"),
-        SetupTarget::ClaudeCode => home.join(".claude").join("skills").join("farm").join("SKILL.md"),
-        SetupTarget::Codex => home.join(".codex").join("skills").join("farm").join("SKILL.md"),
-        SetupTarget::Antigravity => home.join(".agents").join("skills").join("farm").join("SKILL.md"),
-    }
+/// Concise instructions returned by `farm mcp` during `initialize`.
+pub fn mcp_instructions() -> &'static str {
+    "Use `farm` MCP tools to lease and control shared physical Android/iOS phones, simulators, emulators, and vphones; never run raw global `adb` or `xcrun simctl` on shared hosts. Leases acquired through MCP auto-renew and release when the session closes; use the `farm` CLI (`farm --help`) for anything else."
 }
 
 /// Resolve the MCP configuration file path for `target` under `home`.
@@ -351,73 +156,42 @@ fn upsert_codex_toml_mcp_config(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Result of installing (or dry-running) the `farm` skill (and optional MCP entry) for a single target.
+/// Result of installing (or dry-running) the `farm` MCP server entry for a single target.
 #[derive(Clone, Debug, Serialize)]
 pub struct SetupResult {
     pub target: SetupTarget,
-    pub skill_path: String,
+    pub mcp_config_path: String,
     pub written: bool,
     pub dry_run: bool,
     pub mcp_snippet: Value,
     pub mcp_snippet_text: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mcp_cli_command: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub mcp_config_path: Option<String>,
-    pub mcp_installed: bool,
 }
 
-/// Install `SKILL.md` for `targets` under `$HOME` (or preview when `dry_run` is true).
+/// Register the `farm` MCP server for `targets` under `$HOME` (or preview when `dry_run` is true).
 pub fn run_setup(targets: &[SetupTarget], dry_run: bool) -> anyhow::Result<Vec<SetupResult>> {
-    run_setup_with_mcp(targets, dry_run, false)
-}
-
-/// Install `SKILL.md` (and optionally register MCP config) for `targets` under `$HOME`.
-pub fn run_setup_with_mcp(
-    targets: &[SetupTarget],
-    dry_run: bool,
-    install_mcp: bool,
-) -> anyhow::Result<Vec<SetupResult>> {
     let home = std::env::var("HOME")
         .ok()
         .filter(|h| !h.trim().is_empty())
         .map(PathBuf::from)
         .context("HOME environment variable is not set")?;
-    run_setup_in_with_mcp(&home, targets, dry_run, install_mcp)
+    run_setup_in(&home, targets, dry_run)
 }
 
-/// Install `SKILL.md` under an explicit `home` directory (deterministic for tests).
+/// Register the `farm` MCP server under an explicit `home` directory (deterministic for tests).
 pub fn run_setup_in(home: &Path, targets: &[SetupTarget], dry_run: bool) -> anyhow::Result<Vec<SetupResult>> {
-    run_setup_in_with_mcp(home, targets, dry_run, false)
-}
-
-/// Install `SKILL.md` (and optionally register MCP config) under an explicit `home` directory.
-pub fn run_setup_in_with_mcp(
-    home: &Path,
-    targets: &[SetupTarget],
-    dry_run: bool,
-    install_mcp: bool,
-) -> anyhow::Result<Vec<SetupResult>> {
     let selected = if targets.is_empty() {
         SetupTarget::all()
     } else {
         targets
     };
-    let content = skill_markdown();
     let mut results = Vec::with_capacity(selected.len());
     for &target in selected {
-        let path = skill_path_for(target, home);
+        let mcp_path = mcp_config_path_for(target, home);
         let written = if dry_run {
             false
         } else {
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
-            }
-            std::fs::write(&path, &content).with_context(|| format!("write {}", path.display()))?;
-            true
-        };
-        let mcp_path = mcp_config_path_for(target, home);
-        let mcp_installed = if install_mcp && !dry_run {
             match target {
                 SetupTarget::Codex => upsert_codex_toml_mcp_config(&mcp_path)?,
                 SetupTarget::Onicode | SetupTarget::ClaudeCode | SetupTarget::Antigravity => {
@@ -425,19 +199,15 @@ pub fn run_setup_in_with_mcp(
                 }
             }
             true
-        } else {
-            false
         };
         results.push(SetupResult {
             target,
-            skill_path: path.display().to_string(),
+            mcp_config_path: mcp_path.display().to_string(),
             written,
             dry_run,
             mcp_snippet: mcp_snippet_for(target),
             mcp_snippet_text: mcp_snippet_text_for(target),
             mcp_cli_command: mcp_cli_command_for(target).map(str::to_string),
-            mcp_config_path: install_mcp.then(|| mcp_path.display().to_string()),
-            mcp_installed,
         });
     }
     Ok(results)
@@ -448,11 +218,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn setup_targets_snippets_and_install_mcp_roundtrip() {
+    fn setup_targets_snippets_and_mcp_roundtrip() {
         assert_eq!(SetupTarget::all().len(), 4);
-        assert_eq!(instructions_json()["mcp_tools"].as_array().unwrap().len(), 18);
-        assert_eq!(instructions_json()["mcp_resources"].as_array().unwrap().len(), 6);
-        assert_eq!(instructions_json()["mcp_prompts"].as_array().unwrap().len(), 3);
+        assert!(mcp_instructions().len() < 400);
 
         let codex_toml = mcp_snippet_text_for(SetupTarget::Codex);
         let parsed: toml::Value = toml::from_str(&codex_toml).unwrap();
@@ -472,10 +240,14 @@ mod tests {
         std::fs::write(home.path().join(".codex/config.toml"), "model = \"gpt-5\"\n").unwrap();
         std::fs::write(home.path().join(".claude.json"), r#"{"theme":"dark"}"#).unwrap();
 
-        let res = run_setup_in_with_mcp(home.path(), &[], false, true).unwrap();
+        let res = run_setup_in(home.path(), &[], false).unwrap();
         assert_eq!(res.len(), 4);
-        assert!(res.iter().all(|r| r.written && r.mcp_installed));
-        assert!(home.path().join(".agents/skills/farm/SKILL.md").is_file());
+        assert!(res.iter().all(|r| r.written));
+        // Must not write any SKILL.md files.
+        assert!(!home.path().join(".claude/skills/farm/SKILL.md").exists());
+        assert!(!home.path().join(".onicode/skills/farm/SKILL.md").exists());
+        assert!(!home.path().join(".codex/skills/farm/SKILL.md").exists());
+        assert!(!home.path().join(".agents/skills/farm/SKILL.md").exists());
 
         let codex_cfg: toml::Value =
             toml::from_str(&std::fs::read_to_string(home.path().join(".codex/config.toml")).unwrap()).unwrap();

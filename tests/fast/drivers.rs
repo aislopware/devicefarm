@@ -45,9 +45,7 @@ use farm::local::{
 use farm::mcp::{McpState, handle_rpc};
 use farm::passthrough::{build_ad_args, build_adb_args, build_simctl_args};
 use farm::proto::{AgentStatus, DeviceCapabilities, DeviceState, LeaseMode, LeaseOptions, Platform, StatusView};
-use farm::setup::{
-    SetupTarget, instructions_json, instructions_markdown, mcp_snippet_text_for, run_setup_in, skill_markdown,
-};
+use farm::setup::{SetupTarget, mcp_instructions, mcp_snippet_text_for, run_setup_in};
 
 use crate::common::{BASE_TS, android_device, ios_real_device, ios_sim_device, synthetic_png};
 
@@ -882,10 +880,9 @@ async fn doctor_setup_local_and_mcp_unit_flows() {
     assert!(!paths.pid_file.exists());
     assert_eq!(fixed.purged.len(), 1);
 
-    // 2. Setup dry-run vs real write in tempdir.
-    assert!(instructions_markdown().contains("farm run"));
-    assert_eq!(instructions_json()["mcp_tools"].as_array().unwrap().len(), 18);
-    assert!(skill_markdown().starts_with("---\nname: farm\n"));
+    // 2. Setup dry-run vs real MCP config write in tempdir (no SKILL.md files written).
+    assert!(mcp_instructions().contains("farm"));
+    assert!(mcp_instructions().len() < 400);
 
     let fake_home = tempfile::tempdir().unwrap();
     let dry = run_setup_in(fake_home.path(), &[], true).unwrap();
@@ -894,8 +891,10 @@ async fn doctor_setup_local_and_mcp_unit_flows() {
 
     let real = run_setup_in(fake_home.path(), &[SetupTarget::Onicode, SetupTarget::Codex], false).unwrap();
     assert_eq!(real.len(), 2);
-    assert!(Path::new(&real[0].skill_path).is_file());
-    assert!(Path::new(&real[1].skill_path).is_file());
+    assert!(Path::new(&real[0].mcp_config_path).is_file());
+    assert!(Path::new(&real[1].mcp_config_path).is_file());
+    assert!(!fake_home.path().join(".onicode/skills/farm/SKILL.md").exists());
+    assert!(!fake_home.path().join(".codex/skills/farm/SKILL.md").exists());
 
     // 3. Local service templates, baselines, staleness, nuke.
     let plist = render_launchd_plist(Path::new("/usr/local/bin/farm"), &paths);
@@ -954,24 +953,22 @@ async fn doctor_setup_local_and_mcp_unit_flows() {
         .await
         .unwrap();
     let tool_arr = tools["result"]["tools"].as_array().unwrap();
-    assert_eq!(tool_arr.len(), 18);
+    assert_eq!(tool_arr.len(), 6);
     assert!(
         tool_arr
             .iter()
-            .all(|t| t.get("annotations").is_some() && t.get("outputSchema").is_some())
+            .all(|t| t.get("annotations").is_some() && t.get("outputSchema").is_none())
     );
 
     let res_list = handle_rpc(&mut mcp, r#"{"jsonrpc":"2.0","id":4,"method":"resources/list"}"#)
         .await
         .unwrap();
-    let res_arr = res_list["result"]["resources"].as_array().unwrap();
-    assert_eq!(res_arr.len(), 6);
-    assert_eq!(res_arr[0]["uri"], "farm://instructions");
+    assert_eq!(res_list["error"]["code"], -32601);
 
     let prompt_list = handle_rpc(&mut mcp, r#"{"jsonrpc":"2.0","id":41,"method":"prompts/list"}"#)
         .await
         .unwrap();
-    assert_eq!(prompt_list["result"]["prompts"].as_array().unwrap().len(), 3);
+    assert_eq!(prompt_list["error"]["code"], -32601);
 
     // 5. Codex TOML snippet + doctor hub agent drift summary.
     let codex_toml = mcp_snippet_text_for(SetupTarget::Codex);
@@ -998,20 +995,7 @@ async fn doctor_setup_local_and_mcp_unit_flows() {
     )
     .await
     .unwrap();
-    assert!(
-        res_read["result"]["contents"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("farm")
-    );
-
-    let bad_uri = handle_rpc(
-        &mut mcp,
-        r#"{"jsonrpc":"2.0","id":6,"method":"resources/read","params":{"uri":"farm://nope"}}"#,
-    )
-    .await
-    .unwrap();
-    assert_eq!(bad_uri["error"]["code"], -32002);
+    assert_eq!(res_read["error"]["code"], -32601);
 
     let unk_tool = handle_rpc(
         &mut mcp,

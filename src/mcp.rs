@@ -1,10 +1,10 @@
-//! Pure-Rust stdio Model Context Protocol (MCP `2025-11-25`) JSON-RPC 2.0 server (`farm mcp`).
+//! Slim stdio Model Context Protocol (MCP `2025-11-25`) JSON-RPC 2.0 server (`farm mcp`).
 //!
-//! Exposes 18 device-farm tools (with MCP annotations, `structuredContent`, and `outputSchema`),
-//! 6 live `farm://*` resources, and 3 operational prompts. Executes requests concurrently over
-//! stdio with a dedicated JSONL writer task, supports `notifications/cancelled` and
-//! `notifications/progress`, automatically renews MCP-held leases every 1/3 TTL, and releases
-//! all held leases (plus disconnects bridged ADB targets) on stdin EOF or termination signal.
+//! Exposes 6 core device-farm tools (`list_devices`, `lease_device`, `release_device`,
+//! `screenshot_device`, `agent_device`, `run_on_device`) with minimal schema overhead.
+//! Executes requests concurrently over stdio, supports `notifications/cancelled` and
+//! `notifications/progress`, auto-renews MCP-held leases every 1/3 TTL, and releases
+//! all held leases (plus disconnects bridged ADB targets) on stdin EOF or signal.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,7 +18,7 @@ use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 
 use crate::agent::runner::{CommandRunner, RealRunner};
-use crate::api::{AuditFilter, FarmClient, LeaseListFilter};
+use crate::api::FarmClient;
 use crate::passthrough::{
     disconnect_adb, ensure_adb_connected, is_bridge_adb_target, run_ad_captured, run_adb_captured, run_simctl_captured,
 };
@@ -27,17 +27,6 @@ use crate::util::{is_loopback_url, now};
 
 const PROTOCOL_VERSION_LATEST: &str = "2025-11-25";
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
-
-const URI_INSTRUCTIONS: &str = "farm://instructions";
-const URI_DEVICES: &str = "farm://devices";
-const URI_LEASES: &str = "farm://leases";
-const URI_STATUS: &str = "farm://status";
-const URI_CATALOG: &str = "farm://catalog";
-const URI_QUEUE: &str = "farm://queue";
-
-const PROMPT_MOBILE_E2E: &str = "mobile-e2e-workflow";
-const PROMPT_VISUAL_QA: &str = "visual-qa-loop";
-const PROMPT_DEBUG_CRASH: &str = "debug-mobile-crash";
 
 const VALID_LOG_LEVELS: &[&str] = &[
     "debug",
@@ -66,7 +55,6 @@ struct HeldLease {
     lease: LeaseView,
     ttl_minutes: u32,
     last_renewed: i64,
-    request: LeaseRequest,
 }
 
 struct InFlightEntry {
@@ -127,14 +115,7 @@ impl McpState {
         ids
     }
 
-    fn is_held(&self, lease_id: &str) -> bool {
-        self.held
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .contains_key(lease_id)
-    }
-
-    fn track_lease(&self, lease: LeaseView, request: LeaseRequest) {
+    fn track_lease(&self, lease: LeaseView) {
         let ttl_minutes = ((lease.expires_at - lease.created_at).max(60) / 60) as u32;
         let id = lease.id.clone();
         self.held.lock().unwrap_or_else(PoisonError::into_inner).insert(
@@ -143,7 +124,6 @@ impl McpState {
                 lease,
                 ttl_minutes,
                 last_renewed: now(),
-                request,
             },
         );
     }
@@ -178,21 +158,6 @@ impl McpState {
     fn take_all_held(&self) -> Vec<HeldLease> {
         let mut map = self.held.lock().unwrap_or_else(PoisonError::into_inner);
         map.drain().map(|(_, v)| v).collect()
-    }
-
-    fn mark_renewed(&self, lease_id: &str, updated: LeaseView, new_minutes: Option<u32>) {
-        if let Some(entry) = self
-            .held
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get_mut(lease_id)
-        {
-            if let Some(m) = new_minutes {
-                entry.ttl_minutes = m.max(1);
-            }
-            entry.lease = updated;
-            entry.last_renewed = now();
-        }
     }
 
     fn set_log_level(&self, level: &str) {
@@ -382,9 +347,8 @@ fn tool_text_err(message: impl Into<String>) -> Value {
     })
 }
 
-fn annotations_read_only(title: &str) -> Value {
+fn annotations_read_only() -> Value {
     json!({
-        "title": title,
         "readOnlyHint": true,
         "destructiveHint": false,
         "idempotentHint": true,
@@ -395,24 +359,19 @@ fn annotations_read_only(title: &str) -> Value {
 #[derive(Clone, Copy)]
 enum MutationKind {
     Create,
-    IdempotentWrite,
     DeviceAction,
     Release,
-    Rotate,
     Exec,
 }
 
-fn annotations_mutating(title: &str, kind: MutationKind) -> Value {
+fn annotations_mutating(kind: MutationKind) -> Value {
     let (destructive, idempotent, open_world) = match kind {
         MutationKind::Create => (false, false, false),
-        MutationKind::IdempotentWrite => (false, true, false),
         MutationKind::DeviceAction => (false, false, true),
         MutationKind::Release => (true, true, false),
-        MutationKind::Rotate => (true, false, false),
         MutationKind::Exec => (true, false, true),
     };
     json!({
-        "title": title,
         "readOnlyHint": false,
         "destructiveHint": destructive,
         "idempotentHint": idempotent,
@@ -420,212 +379,66 @@ fn annotations_mutating(title: &str, kind: MutationKind) -> Value {
     })
 }
 
-fn tool_def(
-    name: &str,
-    title: &str,
-    description: &str,
-    annotations: Value,
-    input_schema: Value,
-    output_schema: Value,
-) -> Value {
+fn tool_def(name: &str, description: &str, annotations: Value, input_schema: Value) -> Value {
     let mut obj = Map::new();
     obj.insert("name".into(), Value::String(name.to_string()));
-    obj.insert("title".into(), Value::String(title.to_string()));
     obj.insert("description".into(), Value::String(description.to_string()));
     obj.insert("inputSchema".into(), input_schema);
-    obj.insert("outputSchema".into(), output_schema);
     obj.insert("annotations".into(), annotations);
     Value::Object(obj)
-}
-
-fn lease_output_schema() -> Value {
-    json!({
-        "type": "object",
-        "required": ["id", "device_id", "platform", "device_name", "principal", "created_at", "expires_at"],
-        "properties": {
-            "id": { "type": "string" },
-            "device_id": { "type": "string" },
-            "platform": { "type": "string" },
-            "device_name": { "type": "string" },
-            "principal": { "type": "string" },
-            "purpose": { "type": ["string", "null"] },
-            "run_id": { "type": ["string", "null"] },
-            "label": { "type": ["string", "null"] },
-            "created_at": { "type": "integer" },
-            "expires_at": { "type": "integer" },
-            "ended_at": { "type": ["integer", "null"] },
-            "end_reason": { "type": ["string", "null"] },
-            "sticky_hit": { "type": "boolean" },
-            "access": { "type": ["object", "null"] }
-        }
-    })
 }
 
 fn tool_definitions() -> Value {
     Value::Array(vec![
         tool_def(
             "list_devices",
-            "List Farm Devices",
-            "List physical and virtual devices, virtual catalog templates, and hub status summary.",
-            annotations_read_only("List Farm Devices"),
+            "List Android/iOS devices and active MCP leases.",
+            annotations_read_only(),
             json!({
                 "type": "object",
                 "properties": {
                     "platform": { "type": "string", "enum": ["android", "ios"] },
                     "kind": { "type": "string", "enum": ["real", "virtual"] },
-                    "driver": {
-                        "type": "string",
-                        "enum": ["android-usb", "android-emulator", "ios-physical", "ios-simulator", "vphone"]
-                    },
-                    "free_only": {
-                        "type": "boolean",
-                        "description": "Only include currently unleased, online, non-disabled devices."
-                    }
-                }
-            }),
-            json!({
-                "type": "object",
-                "required": ["devices", "summary"],
-                "properties": {
-                    "devices": { "type": "array", "items": { "type": "object" } },
-                    "catalog": { "type": ["object", "null"] },
-                    "status": { "type": ["object", "null"] },
-                    "summary": {
-                        "type": "object",
-                        "required": ["total", "free", "leased", "offline"],
-                        "properties": {
-                            "total": { "type": "integer" },
-                            "free": { "type": "integer" },
-                            "leased": { "type": "integer" },
-                            "offline": { "type": "integer" }
-                        }
-                    }
+                    "free_only": { "type": "boolean" }
                 }
             }),
         ),
         tool_def(
-            "inspect_device",
-            "Inspect Device Details",
-            "Inspect a device's specs, props, capabilities, active lease, recent leases, and recent audit entries.",
-            annotations_read_only("Inspect Device Details"),
+            "lease_device",
+            "Lease a device exclusively (auto-renews, releases on close; agent_device defaults true).",
+            annotations_mutating(MutationKind::Create),
             json!({
                 "type": "object",
                 "properties": {
-                    "device": { "type": "string", "description": "Device id, serial, or name." },
-                    "device_id": { "type": "string", "description": "Alias for `device`." }
-                }
-            }),
-            json!({
-                "type": "object",
-                "required": ["device", "active_lease", "recent_leases", "recent_audit"],
-                "properties": {
-                    "device": { "type": "object" },
-                    "active_lease": { "type": ["object", "null"] },
-                    "recent_leases": { "type": "array", "items": { "type": "object" } },
-                    "recent_audit": { "type": "array", "items": { "type": "object" } }
+                    "platform": { "type": "string", "enum": ["android", "ios"] },
+                    "kind": { "type": "string", "enum": ["real", "virtual"] },
+                    "driver": { "type": "string", "enum": ["android-usb", "android-emulator", "ios-physical", "ios-simulator", "vphone"] },
+                    "device": { "type": "string" },
+                    "model": { "type": "string" },
+                    "os": { "type": "string" },
+                    "minutes": { "type": "integer" },
+                    "wait": { "type": "integer" },
+                    "exclude_devices": { "type": "array", "items": { "type": "string" } },
+                    "agent_device": { "type": "boolean" }
                 }
             }),
         ),
         tool_def(
-            "lease_status",
-            "Inspect Lease Status",
-            "Inspect one lease by lease_id (with remaining seconds and access endpoints), or list active MCP-held and caller leases.",
-            annotations_read_only("Inspect Lease Status"),
+            "release_device",
+            "Release a lease (default: single held lease, or 'all') and disconnect ADB.",
+            annotations_mutating(MutationKind::Release),
             json!({
                 "type": "object",
                 "properties": {
-                    "lease_id": { "type": "string" }
-                }
-            }),
-            json!({
-                "type": "object",
-                "properties": {
-                    "lease": { "type": "object" },
-                    "remaining_seconds": { "type": "integer" },
-                    "active": { "type": "boolean" },
-                    "access": { "type": ["object", "null"] },
-                    "mcp_held": { "type": "boolean" },
-                    "mcp_held_lease_ids": { "type": "array", "items": { "type": "string" } },
-                    "leases": { "type": "array", "items": { "type": "object" } },
-                    "active_count": { "type": "integer" }
-                }
-            }),
-        ),
-        tool_def(
-            "hub_status",
-            "Hub and Agent Status",
-            "Inspect hub version, connected agents (drained state, agent-device version, capabilities), and queue depth.",
-            annotations_read_only("Hub and Agent Status"),
-            json!({
-                "type": "object",
-                "properties": {}
-            }),
-            json!({
-                "type": "object",
-                "required": ["hub_url", "version", "agents", "queue"],
-                "properties": {
-                    "hub_url": { "type": "string" },
-                    "version": { "type": "string" },
-                    "agents": { "type": "array", "items": { "type": "object" } },
-                    "queue": { "type": "integer" },
-                    "victorialogs": { "type": ["object", "null"] }
-                }
-            }),
-        ),
-        tool_def(
-            "queue_status",
-            "Allocation Queue Status",
-            "Inspect waiting lease requests in the hub queue along with per-device refusal reasons.",
-            annotations_read_only("Allocation Queue Status"),
-            json!({
-                "type": "object",
-                "properties": {}
-            }),
-            json!({
-                "type": "object",
-                "required": ["count", "waiting"],
-                "properties": {
-                    "count": { "type": "integer" },
-                    "waiting": { "type": "array", "items": { "type": "object" } }
-                }
-            }),
-        ),
-        tool_def(
-            "whoami",
-            "Caller Identity and Limits",
-            "Return authenticated caller principal, admin status, and effective lease quota limits.",
-            annotations_read_only("Caller Identity and Limits"),
-            json!({
-                "type": "object",
-                "properties": {}
-            }),
-            json!({
-                "type": "object",
-                "required": ["principal", "kind", "ip", "admin", "limits"],
-                "properties": {
-                    "principal": { "type": "string" },
-                    "kind": { "type": "string" },
-                    "display_name": { "type": ["string", "null"] },
-                    "node": { "type": ["string", "null"] },
-                    "ip": { "type": "string" },
-                    "admin": { "type": "boolean" },
-                    "limits": {
-                        "type": "object",
-                        "required": ["max_leases", "default_minutes", "max_minutes"],
-                        "properties": {
-                            "max_leases": { "type": "integer" },
-                            "default_minutes": { "type": "integer" },
-                            "max_minutes": { "type": "integer" }
-                        }
-                    }
+                    "lease_id": { "type": "string" },
+                    "stop": { "type": "boolean" }
                 }
             }),
         ),
         tool_def(
             "screenshot_device",
-            "Capture Device Screenshot",
-            "Capture a screenshot from a leased device or device_id and return an MCP image block plus metadata.",
-            annotations_read_only("Capture Device Screenshot"),
+            "Capture a device screenshot as an inline image (default: single held lease).",
+            annotations_read_only(),
             json!({
                 "type": "object",
                 "properties": {
@@ -633,567 +446,36 @@ fn tool_definitions() -> Value {
                     "device_id": { "type": "string" }
                 }
             }),
-            json!({
-                "type": "object",
-                "required": ["device_id", "lease_id", "mime_type", "bytes"],
-                "properties": {
-                    "device_id": { "type": ["string", "null"] },
-                    "lease_id": { "type": ["string", "null"] },
-                    "mime_type": { "type": "string" },
-                    "bytes": { "type": "integer" }
-                }
-            }),
         ),
         tool_def(
-            "device_logs",
-            "Read Device Logs",
-            "Fetch recent device logs (logcat / Simulator log / iOS logs) for an active lease.",
-            annotations_read_only("Read Device Logs"),
+            "agent_device",
+            "Drive UI over HTTP RPC (open, snapshot, tap, type, home, back, apps, install); no local agent-device CLI needed.",
+            annotations_mutating(MutationKind::DeviceAction),
             json!({
                 "type": "object",
-                "required": ["lease_id"],
                 "properties": {
                     "lease_id": { "type": "string" },
-                    "lines": {
-                        "type": "integer",
-                        "description": "Tail line count (default 200, max 10000)."
-                    },
-                    "filter": {
-                        "type": "string",
-                        "description": "Case-insensitive substring filter applied to log lines."
-                    }
-                }
-            }),
-            json!({
-                "type": "object",
-                "required": ["lease_id", "lines", "filter", "bytes", "logs"],
-                "properties": {
-                    "lease_id": { "type": "string" },
-                    "lines": { "type": "integer" },
-                    "filter": { "type": ["string", "null"] },
-                    "bytes": { "type": "integer" },
-                    "logs": { "type": "string" }
-                }
-            }),
-        ),
-        tool_def(
-            "lease_device",
-            "Lease a Device",
-            "Acquire an exclusive device lease with full selectors. Defaults to agent_device=true; MCP automatically renews held leases and releases them when the session closes.",
-            annotations_mutating("Lease a Device", MutationKind::Create),
-            json!({
-                "type": "object",
-                "properties": {
-                    "platform": { "type": "string", "enum": ["android", "ios"] },
-                    "kind": { "type": "string", "enum": ["real", "virtual"] },
-                    "driver": {
-                        "type": "string",
-                        "enum": ["android-usb", "android-emulator", "ios-physical", "ios-simulator", "vphone"]
-                    },
-                    "model": { "type": "string" },
-                    "os": { "type": "string", "description": "OS version or range (e.g. '18.5', '>=18', '17..19')." },
-                    "min_os": { "type": "integer" },
-                    "class": { "type": "string" },
-                    "device": { "type": "string", "description": "Specific device id, serial, or name." },
-                    "mode": { "type": "string", "enum": ["slim", "full"] },
-                    "except": { "type": "array", "items": { "type": "string" } },
-                    "baseline": { "type": "string" },
-                    "image_tag": { "type": "string" },
-                    "requires": { "type": "array", "items": { "type": "string" } },
-                    "sticky": { "type": "boolean" },
-                    "ephemeral": { "type": "boolean" },
-                    "minutes": { "type": "integer", "description": "Lease TTL in minutes." },
-                    "wait": { "type": "integer", "description": "Seconds to wait in queue if busy." },
-                    "purpose": { "type": "string" },
-                    "run_id": { "type": "string" },
-                    "label": { "type": "string" },
-                    "lease_id": { "type": "string", "description": "Optional custom lease id." },
-                    "idempotency_key": { "type": "string", "description": "Optional idempotency key header." },
-                    "exclude_devices": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Device IDs, serials, or names to exclude from allocation."
-                    },
-                    "agent_device": {
-                        "type": "boolean",
-                        "default": true,
-                        "description": "Start a pinned agent-device proxy for this lease (defaults to true)."
-                    }
-                }
-            }),
-            lease_output_schema(),
-        ),
-        tool_def(
-            "renew_lease",
-            "Renew Device Lease",
-            "Extend the TTL of an active lease.",
-            annotations_mutating("Renew Device Lease", MutationKind::IdempotentWrite),
-            json!({
-                "type": "object",
-                "required": ["lease_id"],
-                "properties": {
-                    "lease_id": { "type": "string" },
-                    "minutes": { "type": "integer", "description": "Optional TTL extension in minutes." }
-                }
-            }),
-            json!({
-                "type": "object",
-                "required": ["lease", "remaining_seconds"],
-                "properties": {
-                    "lease": lease_output_schema(),
-                    "remaining_seconds": { "type": "integer" }
-                }
-            }),
-        ),
-        tool_def(
-            "handover_lease",
-            "Handover Lease to Sub-Agent",
-            "Mint a single-lease scoped Bearer token for safely delegating one active lease to a sub-agent or worker.",
-            annotations_mutating("Handover Lease to Sub-Agent", MutationKind::Create),
-            json!({
-                "type": "object",
-                "required": ["lease_id"],
-                "properties": {
-                    "lease_id": { "type": "string" },
-                    "minutes": { "type": "integer", "description": "Optional scoped token lifetime in minutes." }
-                }
-            }),
-            json!({
-                "type": "object",
-                "required": ["lease_id", "token", "expires_at"],
-                "properties": {
-                    "lease_id": { "type": "string" },
-                    "token": { "type": "string" },
-                    "expires_at": { "type": "integer" },
-                    "agent_device_url": { "type": ["string", "null"] },
-                    "stream_url": { "type": ["string", "null"] },
-                    "mjpeg_url": { "type": ["string", "null"] },
-                    "input_ws_url": { "type": ["string", "null"] }
-                }
-            }),
-        ),
-        tool_def(
-            "rotate_device",
-            "Atomically Rotate Leased Device",
-            "Acquire a replacement device excluding the current device first, then release the old lease only after the replacement is ready.",
-            annotations_mutating("Atomically Rotate Leased Device", MutationKind::Rotate),
-            json!({
-                "type": "object",
-                "required": ["lease_id"],
-                "properties": {
-                    "lease_id": { "type": "string" },
-                    "stop": { "type": "boolean", "description": "Also shut down the previous virtual device on release." },
-                    "platform": { "type": "string", "enum": ["android", "ios"] },
-                    "kind": { "type": "string", "enum": ["real", "virtual"] },
-                    "driver": {
-                        "type": "string",
-                        "enum": ["android-usb", "android-emulator", "ios-physical", "ios-simulator", "vphone"]
-                    },
-                    "model": { "type": "string" },
-                    "os": { "type": "string" },
-                    "min_os": { "type": "integer" },
-                    "class": { "type": "string" },
-                    "mode": { "type": "string", "enum": ["slim", "full"] },
-                    "minutes": { "type": "integer" },
-                    "wait": { "type": "integer" },
-                    "agent_device": { "type": "boolean" },
-                    "exclude_devices": { "type": "array", "items": { "type": "string" } }
-                }
-            }),
-            json!({
-                "type": "object",
-                "required": ["released_lease_id", "previous_device_id", "lease"],
-                "properties": {
-                    "released_lease_id": { "type": "string" },
-                    "previous_device_id": { "type": "string" },
-                    "previous_release_warning": { "type": ["string", "null"] },
-                    "lease": lease_output_schema()
-                }
-            }),
-        ),
-        tool_def(
-            "release_device",
-            "Release Device Lease",
-            "Release a leased device (pass lease_id='all' to release every MCP-held lease) and disconnect any bridged ADB target.",
-            annotations_mutating("Release Device Lease", MutationKind::Release),
-            json!({
-                "type": "object",
-                "required": ["lease_id"],
-                "properties": {
-                    "lease_id": { "type": "string" },
-                    "stop": { "type": "boolean", "description": "Also shut down a virtual device." }
-                }
-            }),
-            json!({
-                "type": "object",
-                "required": ["ok"],
-                "properties": {
-                    "ok": { "type": "boolean" },
-                    "lease_id": { "type": "string" },
-                    "released": { "type": "array", "items": { "type": "string" } },
-                    "failed": { "type": "array", "items": { "type": "object" } }
-                }
-            }),
-        ),
-        tool_def(
-            "release_run",
-            "Release All Leases for Run",
-            "Release all active leases and cancel queued wait requests associated with a run_id.",
-            annotations_mutating("Release All Leases for Run", MutationKind::Release),
-            json!({
-                "type": "object",
-                "required": ["run_id"],
-                "properties": {
-                    "run_id": { "type": "string" },
-                    "stop": { "type": "boolean", "description": "Also shut down virtual devices." }
-                }
-            }),
-            json!({
-                "type": "object",
-                "required": ["run_id", "released_leases", "cancelled_waiters"],
-                "properties": {
-                    "run_id": { "type": "string" },
-                    "released_leases": { "type": "array", "items": { "type": "string" } },
-                    "cancelled_waiters": { "type": "integer" }
+                    "command": { "type": "string" },
+                    "positionals": { "type": "array", "items": { "type": "string" } },
+                    "flags": { "type": "object" }
                 }
             }),
         ),
         tool_def(
             "run_on_device",
-            "Run Guarded Device Command",
-            "Run a guarded adb, local macOS simctl, or agent-device CLI command scoped strictly to a leased device. Auto-connects bridged Android targets and marks non-zero exits as isError=true.",
-            annotations_mutating("Run Guarded Device Command", MutationKind::Exec),
+            "Run guarded adb, local simctl, or agent-device command on a leased device.",
+            annotations_mutating(MutationKind::Exec),
             json!({
                 "type": "object",
-                "required": ["lease_id", "tool", "args"],
+                "required": ["tool", "args"],
                 "properties": {
                     "lease_id": { "type": "string" },
-                    "tool": { "type": "string", "enum": ["simctl", "adb", "agent-device"] },
+                    "tool": { "type": "string", "enum": ["adb", "simctl", "agent-device"] },
                     "args": { "type": "array", "items": { "type": "string" } }
                 }
             }),
-            json!({
-                "type": "object",
-                "required": ["status", "success", "stdout", "stderr"],
-                "properties": {
-                    "status": { "type": "integer" },
-                    "success": { "type": "boolean" },
-                    "stdout": { "type": "string" },
-                    "stderr": { "type": "string" }
-                }
-            }),
-        ),
-        tool_def(
-            "agent_device",
-            "Drive Device via agent-device RPC",
-            "Send a JSON-RPC command directly over HTTP to the lease's pinned agent-device proxy (snapshot, open, tap, press, type, back, home, scroll, etc.) without needing a local agent-device CLI installed.",
-            annotations_mutating("Drive Device via agent-device RPC", MutationKind::DeviceAction),
-            json!({
-                "type": "object",
-                "required": ["lease_id"],
-                "properties": {
-                    "lease_id": { "type": "string" },
-                    "command": {
-                        "type": "string",
-                        "description": "High-level agent-device command (e.g. 'snapshot', 'open', 'tap', 'press', 'type', 'fill', 'back', 'home', 'scroll')."
-                    },
-                    "positionals": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Positional arguments for `command`."
-                    },
-                    "flags": {
-                        "type": "object",
-                        "description": "Optional flag key-value map for `command`."
-                    },
-                    "session": {
-                        "type": "string",
-                        "description": "Optional agent-device session name (defaults to 'farm-<lease_id>')."
-                    },
-                    "method": {
-                        "type": "string",
-                        "description": "Optional raw JSON-RPC method override (e.g. 'agent_device.command')."
-                    },
-                    "params": {
-                        "type": "object",
-                        "description": "Optional raw JSON-RPC params object when using `method`."
-                    }
-                }
-            }),
-            json!({
-                "type": "object",
-                "required": ["lease_id", "device_id", "method", "result"],
-                "properties": {
-                    "lease_id": { "type": "string" },
-                    "device_id": { "type": "string" },
-                    "method": { "type": "string" },
-                    "result": {}
-                }
-            }),
-        ),
-        tool_def(
-            "install_app",
-            "Install App on Device",
-            "Install an .apk, .app, or .ipa onto a leased device (auto-connected adb for Android, local simctl for local iOS Simulators, or agent-device RPC for remote/physical iOS).",
-            annotations_mutating("Install App on Device", MutationKind::IdempotentWrite),
-            json!({
-                "type": "object",
-                "required": ["lease_id", "path"],
-                "properties": {
-                    "lease_id": { "type": "string" },
-                    "path": { "type": "string", "description": "Path to .apk, .app, or .ipa artifact." }
-                }
-            }),
-            json!({
-                "type": "object",
-                "required": ["ok", "lease_id", "device_id", "method", "path"],
-                "properties": {
-                    "ok": { "type": "boolean" },
-                    "lease_id": { "type": "string" },
-                    "device_id": { "type": "string" },
-                    "method": { "type": "string" },
-                    "path": { "type": "string" },
-                    "status": { "type": "integer" },
-                    "stdout": { "type": "string" },
-                    "stderr": { "type": "string" },
-                    "result": {}
-                }
-            }),
-        ),
-        tool_def(
-            "open_url",
-            "Open URL or Deep Link",
-            "Open a web URL or custom-scheme deep link on a leased Android or iOS device.",
-            annotations_mutating("Open URL or Deep Link", MutationKind::DeviceAction),
-            json!({
-                "type": "object",
-                "required": ["lease_id", "url"],
-                "properties": {
-                    "lease_id": { "type": "string" },
-                    "url": { "type": "string", "description": "URL or deep link to open on the device." }
-                }
-            }),
-            json!({
-                "type": "object",
-                "required": ["ok", "lease_id", "device_id", "method", "url"],
-                "properties": {
-                    "ok": { "type": "boolean" },
-                    "lease_id": { "type": "string" },
-                    "device_id": { "type": "string" },
-                    "method": { "type": "string" },
-                    "url": { "type": "string" },
-                    "status": { "type": "integer" },
-                    "stdout": { "type": "string" },
-                    "stderr": { "type": "string" },
-                    "result": {}
-                }
-            }),
         ),
     ])
-}
-
-fn resource_definitions() -> Value {
-    json!([
-        {
-            "uri": URI_INSTRUCTIONS,
-            "name": "Farm Agent Instructions",
-            "description": "Operating guide for leasing and driving Android & iOS devices with farm.",
-            "mimeType": "text/markdown"
-        },
-        {
-            "uri": URI_DEVICES,
-            "name": "Farm Devices",
-            "description": "Live inventory of physical and virtual devices across connected agents.",
-            "mimeType": "application/json"
-        },
-        {
-            "uri": URI_LEASES,
-            "name": "Farm Active Leases",
-            "description": "Live active device leases and MCP-held lease IDs.",
-            "mimeType": "application/json"
-        },
-        {
-            "uri": URI_STATUS,
-            "name": "Farm Hub Status",
-            "description": "Live hub version, connected agents, drained state, and queue depth.",
-            "mimeType": "application/json"
-        },
-        {
-            "uri": URI_CATALOG,
-            "name": "Farm Virtual Device Catalog",
-            "description": "Available virtual simulator/emulator models, OS runtimes, and templates.",
-            "mimeType": "application/json"
-        },
-        {
-            "uri": URI_QUEUE,
-            "name": "Farm Allocation Queue",
-            "description": "Currently queued lease requests with per-device routing explanations.",
-            "mimeType": "application/json"
-        }
-    ])
-}
-
-fn prompt_definitions() -> Value {
-    json!([
-        {
-            "name": PROMPT_MOBILE_E2E,
-            "title": "Mobile E2E Test Workflow",
-            "description": "End-to-end playbook for leasing a mobile device, installing a build, driving UI flows, verifying state, and releasing cleanly.",
-            "arguments": [
-                {
-                    "name": "platform",
-                    "description": "Target platform ('ios' or 'android').",
-                    "required": false
-                },
-                {
-                    "name": "app_path",
-                    "description": "Optional path to .apk, .app, or .ipa artifact to install.",
-                    "required": false
-                },
-                {
-                    "name": "goal",
-                    "description": "Scenario or user journey to execute and verify.",
-                    "required": false
-                }
-            ]
-        },
-        {
-            "name": PROMPT_VISUAL_QA,
-            "title": "Visual QA Inspection Loop",
-            "description": "Iterative screenshot + accessibility snapshot verification loop for inspecting layouts, navigation, and UI regressions on a leased device.",
-            "arguments": [
-                {
-                    "name": "platform",
-                    "description": "Target platform ('ios' or 'android').",
-                    "required": false
-                },
-                {
-                    "name": "target_url",
-                    "description": "Optional URL or deep link to open before inspecting.",
-                    "required": false
-                },
-                {
-                    "name": "focus",
-                    "description": "Visual elements, states, or breakpoints to verify.",
-                    "required": false
-                }
-            ]
-        },
-        {
-            "name": PROMPT_DEBUG_CRASH,
-            "title": "Debug Mobile App Crash",
-            "description": "Diagnostic workflow for reproducing an app crash, capturing device logs and screenshots, and atomically rotating devices if the device is unhealthy.",
-            "arguments": [
-                {
-                    "name": "lease_id",
-                    "description": "Active lease ID if already holding a device.",
-                    "required": false
-                },
-                {
-                    "name": "filter",
-                    "description": "Optional log filter substring (bundle ID, FATAL, Exception, etc.).",
-                    "required": false
-                },
-                {
-                    "name": "symptom",
-                    "description": "Observed crash, hang, or error symptom.",
-                    "required": false
-                }
-            ]
-        }
-    ])
-}
-
-fn render_prompt(name: &str, args: &Value) -> Option<Value> {
-    let arg = |key: &str| {
-        args.get(key)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    };
-    match name {
-        PROMPT_MOBILE_E2E => {
-            let platform = arg("platform").unwrap_or("ios or android");
-            let app_step = match arg("app_path") {
-                Some(path) => format!("Install the build `{path}` using `install_app`."),
-                None => "Install the app artifact using `install_app` if testing a fresh build.".into(),
-            };
-            let goal = arg("goal").unwrap_or("Run the target end-to-end user flow and verify expected UI state.");
-            let text = format!(
-                "Execute a mobile end-to-end test workflow on {platform} using the `farm` MCP tools:\n\
-                 1. Inspect available fleet capacity with `list_devices` (or read `farm://devices`) and check `hub_status` if needed.\n\
-                 2. Acquire an exclusive device lease with `lease_device` (keep `agent_device: true` and set `wait: 120` when fleet is busy).\n\
-                 3. {app_step}\n\
-                 4. Drive the app using `agent_device` (`open`, `snapshot`, `press`/`tap`, `fill`/`type`, `scroll`, `wait`) — it works directly over HTTP even without a local `agent-device` CLI.\n\
-                 5. Goal to verify: {goal}\n\
-                 6. On any failure, capture both `screenshot_device` and `device_logs` before concluding. If the device itself is wedged, use `rotate_device` to atomically swap to a healthy device.\n\
-                 7. Always finish by calling `release_device` (or `release_run` if using a shared `run_id`)."
-            );
-            Some(json!({
-                "description": "End-to-end mobile testing playbook using farm MCP tools.",
-                "messages": [{
-                    "role": "user",
-                    "content": { "type": "text", "text": text }
-                }]
-            }))
-        }
-        PROMPT_VISUAL_QA => {
-            let platform = arg("platform").unwrap_or("ios or android");
-            let url_step = match arg("target_url") {
-                Some(url) => format!("Open `{url}` on the leased device using `open_url`."),
-                None => "Open the target app or deep link with `open_url` or `agent_device(command=\"open\")`.".into(),
-            };
-            let focus = arg("focus")
-                .unwrap_or("layout alignment, clipped text, overlapping controls, and loading/error states");
-            let text = format!(
-                "Run a visual QA inspection loop on {platform} using the `farm` MCP tools:\n\
-                 1. Reuse an active lease (`lease_status`) or acquire one via `lease_device(platform=..., agent_device=true)`.\n\
-                 2. {url_step}\n\
-                 3. Capture the current screen with `screenshot_device(lease_id=...)` AND inspect the UI tree with `agent_device(lease_id=..., command=\"snapshot\", positionals=[\"-i\"])`.\n\
-                 4. Inspect specifically for: {focus}.\n\
-                 5. Navigate through each state via `agent_device` (`tap`/`press`/`scroll`/`back`) and re-capture `screenshot_device` after each transition.\n\
-                 6. Report concrete findings tied to each screen, then release the device with `release_device` when finished."
-            );
-            Some(json!({
-                "description": "Visual QA screenshot and UI snapshot inspection loop.",
-                "messages": [{
-                    "role": "user",
-                    "content": { "type": "text", "text": text }
-                }]
-            }))
-        }
-        PROMPT_DEBUG_CRASH => {
-            let lease_hint = match arg("lease_id") {
-                Some(lid) => format!("Use active lease `{lid}` (verify it is live via `lease_status`)."),
-                None => "Check `lease_status` for an existing lease, or acquire one with `lease_device`.".into(),
-            };
-            let filter_hint = match arg("filter") {
-                Some(f) => format!("pass `filter: \"{f}\"` to `device_logs`"),
-                None => {
-                    "start with `lines: 300` and filter by the app bundle/package name or `FATAL`/`Exception`".into()
-                }
-            };
-            let symptom = arg("symptom").unwrap_or("app crash, freeze, or unexpected exit");
-            let text = format!(
-                "Debug a mobile crash ({symptom}) using the `farm` MCP tools:\n\
-                 1. {lease_hint}\n\
-                 2. Inspect device metadata and capabilities with `inspect_device`.\n\
-                 3. Capture immediate visual state with `screenshot_device`.\n\
-                 4. Pull device logs with `device_logs` ({filter_hint}).\n\
-                 5. If reproducing interactively, drive the reproduction steps via `agent_device` (or `open_url` / `run_on_device`) and re-read `device_logs` immediately after the failure.\n\
-                 6. If the failure looks like a broken host or wedged device rather than an app bug, call `rotate_device` to atomically acquire a different device and re-test.\n\
-                 7. Summarize root cause with relevant log excerpts, and release the lease via `release_device` when done."
-            );
-            Some(json!({
-                "description": "Mobile crash reproduction and log/screenshot triage playbook.",
-                "messages": [{
-                    "role": "user",
-                    "content": { "type": "text", "text": text }
-                }]
-            }))
-        }
-        _ => None,
-    }
 }
 
 enum ParsedLine {
@@ -1256,15 +538,13 @@ fn handle_sync_request(state: &McpState, id: &Value, method: &str, params: &Valu
                     "protocolVersion": version,
                     "capabilities": {
                         "tools": { "listChanged": false },
-                        "resources": { "listChanged": false },
-                        "prompts": { "listChanged": false },
                         "logging": {}
                     },
                     "serverInfo": {
                         "name": "farm",
                         "version": env!("CARGO_PKG_VERSION")
                     },
-                    "instructions": crate::setup::instructions_markdown()
+                    "instructions": crate::setup::mcp_instructions()
                 }),
             ))
         }
@@ -1285,18 +565,6 @@ fn handle_sync_request(state: &McpState, id: &Value, method: &str, params: &Valu
             Some(rpc_ok(id, &json!({})))
         }
         "tools/list" => Some(rpc_ok(id, &json!({ "tools": tool_definitions() }))),
-        "resources/list" => Some(rpc_ok(id, &json!({ "resources": resource_definitions() }))),
-        "prompts/list" => Some(rpc_ok(id, &json!({ "prompts": prompt_definitions() }))),
-        "prompts/get" => {
-            let Some(name) = params.get("name").and_then(Value::as_str) else {
-                return Some(rpc_err(id, -32602, "prompts/get requires params.name"));
-            };
-            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            match render_prompt(name, &args) {
-                Some(prompt) => Some(rpc_ok(id, &prompt)),
-                None => Some(rpc_err(id, -32602, format!("unknown prompt: {name}"))),
-            }
-        }
         _ => None,
     }
 }
@@ -1315,17 +583,11 @@ async fn dispatch_rpc_request(state: &McpState, id: &Value, method: &str, params
             let result = Box::pin(dispatch_tool(state, name, &args, progress_token.as_ref())).await;
             rpc_ok(id, &result)
         }
-        "resources/read" => {
-            let Some(uri) = params.get("uri").and_then(Value::as_str) else {
-                return rpc_err(id, -32602, "resources/read requires params.uri");
-            };
-            Box::pin(handle_read_resource(state, id, uri)).await
-        }
         other => rpc_err(id, -32601, format!("method not found: {other}")),
     }
 }
 
-/// Pure JSON-RPC 2.0 line handler (100% unit- and fuzz-testable without spawning stdio).
+/// Pure JSON-RPC 2.0 line handler (unit- and fuzz-testable without spawning stdio).
 ///
 /// Returns `None` for blank lines or JSON-RPC notifications (requests without `id`).
 pub async fn handle_rpc(state: &mut McpState, line: &str) -> Option<Value> {
@@ -1342,79 +604,37 @@ pub async fn handle_rpc(state: &mut McpState, line: &str) -> Option<Value> {
     }
 }
 
-async fn handle_read_resource(state: &McpState, id: &Value, uri: &str) -> Value {
-    let json_content = |payload: &Value| {
-        let text = serde_json::to_string_pretty(payload).unwrap_or_else(|_| payload.to_string());
-        rpc_ok(
-            id,
-            &json!({
-                "contents": [{
-                    "uri": uri,
-                    "mimeType": "application/json",
-                    "text": text
-                }]
-            }),
-        )
-    };
-    match uri {
-        URI_INSTRUCTIONS => rpc_ok(
-            id,
-            &json!({
-                "contents": [{
-                    "uri": URI_INSTRUCTIONS,
-                    "mimeType": "text/markdown",
-                    "text": crate::setup::instructions_markdown()
-                }]
-            }),
-        ),
-        URI_DEVICES => match state.client.devices().await {
-            Ok(devices) => json_content(&json!({ "devices": devices })),
-            Err(e) => rpc_err(id, -32000, format!("read {uri} failed: {e}")),
-        },
-        URI_LEASES => match state.client.leases(&LeaseListFilter::default()).await {
-            Ok(leases) => json_content(&json!({
-                "mcp_held_lease_ids": state.held_lease_ids_sync(),
-                "leases": leases,
-            })),
-            Err(e) => rpc_err(id, -32000, format!("read {uri} failed: {e}")),
-        },
-        URI_STATUS => match state.client.status().await {
-            Ok(status) => json_content(&serde_json::to_value(&status).unwrap_or_else(|_| json!({}))),
-            Err(e) => rpc_err(id, -32000, format!("read {uri} failed: {e}")),
-        },
-        URI_CATALOG => match state.client.catalog().await {
-            Ok(catalog) => json_content(&serde_json::to_value(&catalog).unwrap_or_else(|_| json!({}))),
-            Err(e) => rpc_err(id, -32000, format!("read {uri} failed: {e}")),
-        },
-        URI_QUEUE => match state.client.queue().await {
-            Ok(queue) => json_content(&serde_json::to_value(&queue).unwrap_or_else(|_| json!({}))),
-            Err(e) => rpc_err(id, -32000, format!("read {uri} failed: {e}")),
-        },
-        _ => rpc_err(id, -32002, format!("unknown resource URI: {uri}")),
-    }
-}
-
 async fn dispatch_tool(state: &McpState, name: &str, args: &Value, progress_token: Option<&Value>) -> Value {
     match name {
         "list_devices" => tool_list_devices(state, args).await,
-        "inspect_device" => tool_inspect_device(state, args).await,
-        "lease_status" => tool_lease_status(state, args).await,
-        "hub_status" => tool_hub_status(state).await,
-        "queue_status" => tool_queue_status(state).await,
-        "whoami" => tool_whoami(state).await,
-        "screenshot_device" => tool_screenshot_device(state, args).await,
-        "device_logs" => tool_device_logs(state, args).await,
         "lease_device" => tool_lease_device(state, args, progress_token).await,
-        "renew_lease" => tool_renew_lease(state, args).await,
-        "handover_lease" => tool_handover_lease(state, args).await,
-        "rotate_device" => tool_rotate_device(state, args, progress_token).await,
         "release_device" => tool_release_device(state, args).await,
-        "release_run" => tool_release_run(state, args).await,
-        "run_on_device" => tool_run_on_device(state, args).await,
+        "screenshot_device" => tool_screenshot_device(state, args).await,
         "agent_device" => tool_agent_device(state, args).await,
-        "install_app" => tool_install_app(state, args).await,
-        "open_url" => tool_open_url(state, args).await,
+        "run_on_device" => tool_run_on_device(state, args).await,
         other => tool_text_err(format!("unknown tool: {other}")),
+    }
+}
+
+fn resolve_lease_id(state: &McpState, args: &Value, tool_name: &str) -> Result<String, String> {
+    if let Some(lid) = args
+        .get("lease_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(lid.to_string());
+    }
+    let held = state.held_lease_ids_sync();
+    match held.as_slice() {
+        [only] => Ok(only.clone()),
+        [] => Err(format!(
+            "{tool_name} requires `lease_id` (no active MCP lease; call `lease_device` first)"
+        )),
+        many => Err(format!(
+            "{tool_name} requires `lease_id` (multiple active MCP leases: {})",
+            many.join(", ")
+        )),
     }
 }
 
@@ -1462,18 +682,6 @@ fn ad_state_dir(lease_id: &str) -> String {
         .join(format!("farm-ad-{safe}"))
         .display()
         .to_string()
-}
-
-fn safe_adb_shell_arg(raw: &str) -> String {
-    if !raw.is_empty()
-        && raw
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'/' | b'.' | b'-' | b'_' | b'~' | b'+'))
-    {
-        raw.to_string()
-    } else {
-        format!("'{}'", raw.replace('\'', "'\\''"))
-    }
 }
 
 async fn lookup_device(state: &McpState, device_id: &str) -> Option<DeviceView> {
@@ -1534,7 +742,7 @@ fn resolve_local_simctl_target(
     }
     if !is_loopback_url(state.client.base_url()) {
         return Err(
-            "simctl is only available on a local macOS hub (current hub is remote); use the `agent_device` tool or `run_on_device(tool=\"agent-device\")` instead"
+            "simctl is only available on a local macOS hub (current hub is remote); use the `agent_device` tool instead"
                 .into(),
         );
     }
@@ -1542,7 +750,7 @@ fn resolve_local_simctl_target(
     if driver != Some(DriverKind::IosSimulator) {
         let drv_label = driver.map_or("unknown", DriverKind::as_str);
         return Err(format!(
-            "simctl only supports local iOS Simulators (device `{}` has driver `{drv_label}`); use the `agent_device` tool or `run_on_device(tool=\"agent-device\")` instead",
+            "simctl only supports local iOS Simulators (device `{}` has driver `{drv_label}`); use the `agent_device` tool instead",
             lease.device_id
         ));
     }
@@ -1623,12 +831,9 @@ async fn tool_list_devices(state: &McpState, args: &Value) -> Value {
         .count();
     let leased = devices.iter().filter(|d| d.lease_id.is_some()).count();
     let offline = devices.iter().filter(|d| !d.online).count();
-    let catalog = state.client.catalog().await.ok();
-    let status = state.client.status().await.ok();
     tool_text_ok(&json!({
         "devices": devices,
-        "catalog": catalog,
-        "status": status,
+        "held_lease_ids": state.held_lease_ids_sync(),
         "summary": {
             "total": total,
             "free": free,
@@ -1636,216 +841,6 @@ async fn tool_list_devices(state: &McpState, args: &Value) -> Value {
             "offline": offline,
         }
     }))
-}
-
-async fn tool_inspect_device(state: &McpState, args: &Value) -> Value {
-    let target = args
-        .get("device")
-        .or_else(|| args.get("device_id"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let Some(target) = target else {
-        return tool_text_err("inspect_device requires `device` (device id, serial, or name)");
-    };
-
-    let devices = match state.client.devices().await {
-        Ok(ds) => ds,
-        Err(e) => return tool_text_err(format!("inspect_device failed: {e}")),
-    };
-    let Some(dev) = devices
-        .into_iter()
-        .find(|d| d.info.id == target || d.info.serial == target || d.info.name == target)
-    else {
-        return tool_text_err(format!("no device matching `{target}`"));
-    };
-    let active_lease = match dev.lease_id.as_deref() {
-        Some(lid) => state.client.get_lease(lid).await.ok(),
-        None => None,
-    };
-    let recent_leases = state
-        .client
-        .leases(&LeaseListFilter {
-            all: true,
-            limit: Some(10),
-            device: Some(dev.info.id.clone()),
-            ..LeaseListFilter::default()
-        })
-        .await
-        .unwrap_or_default();
-    let recent_audit = state
-        .client
-        .audit(&AuditFilter {
-            limit: Some(10),
-            device: Some(dev.info.id.clone()),
-            ..AuditFilter::default()
-        })
-        .await
-        .unwrap_or_default();
-    tool_text_ok(&json!({
-        "device": dev,
-        "active_lease": active_lease,
-        "recent_leases": recent_leases,
-        "recent_audit": recent_audit,
-    }))
-}
-
-async fn tool_lease_status(state: &McpState, args: &Value) -> Value {
-    if let Some(id) = args
-        .get("lease_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return match state.client.get_lease(id).await {
-            Ok(lease) => {
-                let remaining_seconds = if lease.ended_at.is_some() {
-                    0
-                } else {
-                    (lease.expires_at - now()).max(0)
-                };
-                let access = lease.access.clone();
-                let active = lease.ended_at.is_none();
-                let mcp_held = state.is_held(&lease.id);
-                tool_text_ok(&json!({
-                    "lease": lease,
-                    "remaining_seconds": remaining_seconds,
-                    "active": active,
-                    "access": access,
-                    "mcp_held": mcp_held,
-                }))
-            }
-            Err(e) => tool_text_err(format!("lease_status failed: {e}")),
-        };
-    }
-    let held_ids = state.held_lease_ids_sync();
-    match state.client.leases(&LeaseListFilter::default()).await {
-        Ok(leases) => {
-            let active_count = leases.iter().filter(|l| l.ended_at.is_none()).count();
-            tool_text_ok(&json!({
-                "mcp_held_lease_ids": held_ids,
-                "leases": leases,
-                "active_count": active_count,
-            }))
-        }
-        Err(e) => tool_text_err(format!("lease_status failed: {e}")),
-    }
-}
-
-async fn tool_hub_status(state: &McpState) -> Value {
-    match state.client.status().await {
-        Ok(status) => tool_text_ok(&json!({
-            "hub_url": state.client.base_url(),
-            "version": status.version,
-            "agents": status.agents,
-            "queue": status.queue,
-            "victorialogs": status.victorialogs,
-        })),
-        Err(e) => tool_text_err(format!("hub_status failed: {e}")),
-    }
-}
-
-async fn tool_queue_status(state: &McpState) -> Value {
-    match state.client.queue().await {
-        Ok(queue) => tool_text_ok(&json!({
-            "count": queue.waiting.len(),
-            "waiting": queue.waiting,
-        })),
-        Err(e) => tool_text_err(format!("queue_status failed: {e}")),
-    }
-}
-
-async fn tool_whoami(state: &McpState) -> Value {
-    match state.client.whoami().await {
-        Ok(who) => tool_text_ok(&serde_json::to_value(&who).unwrap_or_else(|_| json!({}))),
-        Err(e) => tool_text_err(format!("whoami failed: {e}")),
-    }
-}
-
-async fn tool_screenshot_device(state: &McpState, args: &Value) -> Value {
-    let lease_id = args
-        .get("lease_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let device_id_arg = args
-        .get("device_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-
-    let bytes_res = if let Some(lid) = lease_id {
-        state.client.lease_screenshot(lid).await
-    } else if let Some(did) = device_id_arg {
-        state.client.screenshot(did).await
-    } else {
-        return tool_text_err("screenshot_device requires `lease_id` or `device_id`");
-    };
-
-    match bytes_res {
-        Ok(bytes) => {
-            let resolved_device_id = if let Some(d) = device_id_arg {
-                Some(d.to_string())
-            } else if let Some(lid) = lease_id {
-                if let Some(held) = state.get_held_lease(lid) {
-                    Some(held.lease.device_id)
-                } else {
-                    state.client.get_lease(lid).await.ok().map(|l| l.device_id)
-                }
-            } else {
-                None
-            };
-            let mime = if bytes.starts_with(&[0xff, 0xd8]) {
-                "image/jpeg"
-            } else {
-                "image/png"
-            };
-            let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-            json!({
-                "content": [{
-                    "type": "image",
-                    "data": b64,
-                    "mimeType": mime
-                }],
-                "structuredContent": {
-                    "device_id": resolved_device_id,
-                    "lease_id": lease_id,
-                    "mime_type": mime,
-                    "bytes": bytes.len(),
-                },
-                "isError": false
-            })
-        }
-        Err(e) => tool_text_err(format!("screenshot_device failed: {e}")),
-    }
-}
-
-async fn tool_device_logs(state: &McpState, args: &Value) -> Value {
-    let Some(lease_id) = args
-        .get("lease_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return tool_text_err("device_logs requires `lease_id`");
-    };
-    let lines = parse_u32_arg(args, "lines").map_or(200, |n| n.clamp(1, 10_000));
-    let filter = args
-        .get("filter")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-
-    match state.client.lease_logs(lease_id, lines, filter).await {
-        Ok(logs) => tool_text_ok(&json!({
-            "lease_id": lease_id,
-            "lines": lines,
-            "filter": filter,
-            "bytes": logs.len(),
-            "logs": logs,
-        })),
-        Err(e) => tool_text_err(format!("device_logs failed: {e}")),
-    }
 }
 
 fn parse_lease_request(args: &Value) -> Result<LeaseRequest, String> {
@@ -1941,7 +936,7 @@ async fn tool_lease_device(state: &McpState, args: &Value, progress_token: Optio
                 Some(100),
                 &format!("Acquired lease {} on {}", lease.id, lease.device_id),
             );
-            state.track_lease(lease.clone(), req);
+            state.track_lease(lease.clone());
             tool_text_ok(&serde_json::to_value(&lease).unwrap_or_else(|_| json!({})))
         }
         Err(e) => {
@@ -1957,200 +952,10 @@ async fn tool_lease_device(state: &McpState, args: &Value, progress_token: Optio
     }
 }
 
-async fn tool_renew_lease(state: &McpState, args: &Value) -> Value {
-    let Some(lease_id) = args
-        .get("lease_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return tool_text_err("renew_lease requires `lease_id`");
-    };
-    let minutes = parse_u32_arg(args, "minutes");
-    match state.client.renew_lease(lease_id, minutes).await {
-        Ok(updated) => {
-            let remaining_seconds = (updated.expires_at - now()).max(0);
-            state.mark_renewed(lease_id, updated.clone(), minutes);
-            tool_text_ok(&json!({
-                "lease": updated,
-                "remaining_seconds": remaining_seconds,
-            }))
-        }
-        Err(e) => tool_text_err(format!("renew_lease failed: {e}")),
-    }
-}
-
-async fn tool_handover_lease(state: &McpState, args: &Value) -> Value {
-    let Some(lease_id) = args
-        .get("lease_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return tool_text_err("handover_lease requires `lease_id`");
-    };
-    let minutes = parse_u32_arg(args, "minutes");
-    match state.client.handover_lease(lease_id, minutes).await {
-        Ok(resp) => tool_text_ok(&serde_json::to_value(&resp).unwrap_or_else(|_| json!({}))),
-        Err(e) => tool_text_err(format!("handover_lease failed: {e}")),
-    }
-}
-
-async fn tool_rotate_device(state: &McpState, args: &Value, progress_token: Option<&Value>) -> Value {
-    let Some(lease_id) = args
-        .get("lease_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return tool_text_err("rotate_device requires `lease_id`");
-    };
-    let stop = args.get("stop").and_then(Value::as_bool).unwrap_or(false);
-
-    // Keep the previous lease tracked & active until the replacement succeeds (atomic swap!).
-    let prev_held = state.get_held_lease(lease_id);
-    let prev_lease = match state.client.get_lease(lease_id).await {
-        Ok(l) => l,
-        Err(e) => return tool_text_err(format!("lookup lease {lease_id} failed: {e}")),
-    };
-    if prev_lease.ended_at.is_some() {
-        let _ = state.untrack_lease(lease_id);
-        return tool_text_err(format!("lease {lease_id} has already ended"));
-    }
-
-    let mut next_req = prev_held.map_or_else(
-        || LeaseRequest {
-            platform: Some(prev_lease.platform.as_str().to_string()),
-            purpose: prev_lease.purpose.clone().or_else(|| Some("mcp:rotate".into())),
-            agent_device: prev_lease.access.as_ref().is_some_and(|a| a.agent_device_url.is_some()),
-            run_id: prev_lease.run_id.clone(),
-            label: prev_lease.label.clone(),
-            requester: Some("mcp".into()),
-            ..LeaseRequest::default()
-        },
-        |h| h.request,
-    );
-
-    if next_req.platform.is_none() {
-        next_req.platform = Some(prev_lease.platform.as_str().to_string());
-    }
-    next_req.device = None;
-    next_req.lease_id = None;
-    next_req.sticky = Some(false);
-
-    if let Some(p) = args.get("platform").and_then(Value::as_str) {
-        let Some(parsed) = Platform::parse(p) else {
-            return tool_text_err(format!("unknown platform `{p}` (use android or ios)"));
-        };
-        next_req.platform = Some(parsed.as_str().to_string());
-    }
-    if let Some(k) = args.get("kind").and_then(Value::as_str) {
-        let Some(parsed) = DeviceKind::parse(k) else {
-            return tool_text_err(format!("unknown kind `{k}` (use real or virtual)"));
-        };
-        next_req.kind = Some(parsed.as_str().to_string());
-    }
-    if let Some(drv) = args.get("driver").and_then(Value::as_str) {
-        let Some(parsed) = DriverKind::parse(drv) else {
-            return tool_text_err(format!(
-                "unknown driver `{drv}` (use android-usb, android-emulator, ios-physical, ios-simulator, vphone)"
-            ));
-        };
-        let drv_str = parsed.as_str().to_string();
-        next_req.requires.retain(|r| DriverKind::parse(r).is_none());
-        next_req.requires.push(drv_str);
-    }
-    if let Some(m) = args.get("model").and_then(Value::as_str) {
-        next_req.model = Some(m.to_string());
-    }
-    if let Some(o) = args.get("os").and_then(Value::as_str) {
-        next_req.os = Some(o.to_string());
-    }
-    if let Some(min_os) = parse_u32_arg(args, "min_os") {
-        next_req.min_os = Some(min_os);
-    }
-    if let Some(c) = args.get("class").and_then(Value::as_str) {
-        next_req.class = Some(c.to_string());
-    }
-    if let Some(m) = args.get("mode").and_then(Value::as_str) {
-        let Some(parsed) = LeaseMode::parse(m) else {
-            return tool_text_err(format!("unknown mode `{m}` (use slim or full)"));
-        };
-        next_req.mode = Some(parsed);
-    }
-    if let Some(mins) = parse_u32_arg(args, "minutes") {
-        next_req.minutes = Some(mins);
-    }
-    if let Some(w) = parse_u32_arg(args, "wait") {
-        next_req.wait = Some(w);
-    }
-    if let Some(ad) = args.get("agent_device").and_then(Value::as_bool) {
-        next_req.agent_device = ad;
-    }
-
-    if !next_req.exclude_devices.iter().any(|d| d == &prev_lease.device_id) {
-        next_req.exclude_devices.push(prev_lease.device_id.clone());
-    }
-    for extra in parse_string_vec_arg(args, "exclude_devices") {
-        if !next_req.exclude_devices.iter().any(|d| d == &extra) {
-            next_req.exclude_devices.push(extra);
-        }
-    }
-
-    let new_lease = match run_with_progress(
-        state,
-        progress_token,
-        "Acquiring replacement device before releasing current lease...",
-        "Waiting for replacement device allocation or boot...",
-        state.client.create_lease(&next_req, None),
-    )
-    .await
-    {
-        Ok(l) => l,
-        Err(e) => {
-            return tool_text_err(format!(
-                "rotate_device failed (previous lease {lease_id} kept active): {e}"
-            ));
-        }
-    };
-
-    state.track_lease(new_lease.clone(), next_req);
-    state.emit_progress(
-        progress_token,
-        80,
-        Some(100),
-        "Replacement lease ready; releasing previous lease...",
-    );
-
-    let prev_warning = match state.client.release_lease(lease_id, stop).await {
-        Err(e) if !e.is_not_found() && !e.is_gone() => Some(format!("previous lease {lease_id} release failed: {e}")),
-        _ => None,
-    };
-    let _ = state.untrack_lease(lease_id);
-    state.disconnect_lease_adb(&prev_lease).await;
-
-    state.emit_progress(
-        progress_token,
-        100,
-        Some(100),
-        &format!("Rotated to lease {} on {}", new_lease.id, new_lease.device_id),
-    );
-    tool_text_ok(&json!({
-        "released_lease_id": lease_id,
-        "previous_device_id": prev_lease.device_id,
-        "previous_release_warning": prev_warning,
-        "lease": new_lease,
-    }))
-}
-
 async fn tool_release_device(state: &McpState, args: &Value) -> Value {
-    let Some(lease_id) = args
-        .get("lease_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return tool_text_err("release_device requires `lease_id`");
+    let lease_id = match resolve_lease_id(state, args, "release_device") {
+        Ok(id) => id,
+        Err(msg) => return tool_text_err(msg),
     };
     let stop = args.get("stop").and_then(Value::as_bool).unwrap_or(false);
     if lease_id == "all" {
@@ -2181,13 +986,13 @@ async fn tool_release_device(state: &McpState, args: &Value) -> Value {
         );
     }
 
-    let lease_for_adb = match state.get_held_lease(lease_id) {
+    let lease_for_adb = match state.get_held_lease(&lease_id) {
         Some(h) => Some(h.lease),
-        None => state.client.get_lease(lease_id).await.ok(),
+        None => state.client.get_lease(&lease_id).await.ok(),
     };
-    match state.client.release_lease(lease_id, stop).await {
+    match state.client.release_lease(&lease_id, stop).await {
         Ok(()) => {
-            let _ = state.untrack_lease(lease_id);
+            let _ = state.untrack_lease(&lease_id);
             if let Some(l) = lease_for_adb {
                 state.disconnect_lease_adb(&l).await;
             }
@@ -2197,120 +1002,74 @@ async fn tool_release_device(state: &McpState, args: &Value) -> Value {
     }
 }
 
-async fn tool_release_run(state: &McpState, args: &Value) -> Value {
-    let Some(run_id) = args
-        .get("run_id")
+async fn tool_screenshot_device(state: &McpState, args: &Value) -> Value {
+    let device_id_arg = args
+        .get("device_id")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return tool_text_err("release_run requires `run_id`");
+        .filter(|s| !s.is_empty());
+    let lease_id_opt = if device_id_arg.is_some() && args.get("lease_id").is_none() {
+        None
+    } else {
+        match resolve_lease_id(state, args, "screenshot_device") {
+            Ok(id) => Some(id),
+            Err(msg) => return tool_text_err(msg),
+        }
     };
-    let stop = args.get("stop").and_then(Value::as_bool).unwrap_or(false);
-    match state.client.release_run(run_id, stop).await {
-        Ok(resp) => {
-            for lid in &resp.released_leases {
-                if let Some(entry) = state.untrack_lease(lid) {
-                    state.disconnect_lease_adb(&entry.lease).await;
+
+    let bytes_res = if let Some(lid) = lease_id_opt.as_deref() {
+        state.client.lease_screenshot(lid).await
+    } else if let Some(did) = device_id_arg {
+        state.client.screenshot(did).await
+    } else {
+        return tool_text_err("screenshot_device requires `lease_id` or `device_id`");
+    };
+
+    match bytes_res {
+        Ok(bytes) => {
+            let resolved_device_id = if let Some(d) = device_id_arg {
+                Some(d.to_string())
+            } else if let Some(lid) = lease_id_opt.as_deref() {
+                if let Some(held) = state.get_held_lease(lid) {
+                    Some(held.lease.device_id)
+                } else {
+                    state.client.get_lease(lid).await.ok().map(|l| l.device_id)
                 }
-            }
-            tool_text_ok(&serde_json::to_value(&resp).unwrap_or_else(|_| json!({})))
-        }
-        Err(e) => tool_text_err(format!("release_run failed: {e}")),
-    }
-}
-
-async fn tool_run_on_device(state: &McpState, args: &Value) -> Value {
-    let Some(lease_id) = args
-        .get("lease_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return tool_text_err("run_on_device requires `lease_id`");
-    };
-    let Some(tool) = args.get("tool").and_then(Value::as_str) else {
-        return tool_text_err("run_on_device requires `tool` ('simctl' | 'adb' | 'agent-device')");
-    };
-    let cmd_args = parse_string_vec_arg(args, "args");
-    if cmd_args.is_empty() {
-        return tool_text_err("run_on_device requires a non-empty `args` array");
-    }
-
-    let lease = match state.client.get_lease(lease_id).await {
-        Ok(l) => l,
-        Err(e) => return tool_text_err(format!("lookup lease {lease_id} failed: {e}")),
-    };
-    if lease.ended_at.is_some() {
-        return tool_text_err(format!("lease {lease_id} has already ended"));
-    }
-
-    let output = match tool {
-        "simctl" => {
-            let dev = lookup_device(state, &lease.device_id).await;
-            let target = match resolve_local_simctl_target(state, &lease, dev.as_ref()) {
-                Ok(t) => t,
-                Err(msg) => return tool_text_err(msg),
+            } else {
+                None
             };
-            run_simctl_captured(
-                state.runner.as_ref(),
-                &target.udid,
-                target.device_set.as_deref(),
-                &cmd_args,
-            )
-            .await
-            .map_err(|e| format!("{e:#}"))
-        }
-        "adb" => {
-            let dev = lookup_device(state, &lease.device_id).await;
-            let target = match resolve_android_adb_target(state, &lease, dev.as_ref()).await {
-                Ok(t) => t,
-                Err(msg) => return tool_text_err(msg),
+            let mime = if bytes.starts_with(&[0xff, 0xd8]) {
+                "image/jpeg"
+            } else {
+                "image/png"
             };
-            run_adb_captured(state.runner.as_ref(), &target.serial, target.adb_port, &cmd_args)
-                .await
-                .map_err(|e| format!("{e:#}"))
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            json!({
+                "content": [{
+                    "type": "image",
+                    "data": b64,
+                    "mimeType": mime
+                }],
+                "structuredContent": {
+                    "device_id": resolved_device_id,
+                    "lease_id": lease_id_opt,
+                    "mime_type": mime,
+                    "bytes": bytes.len(),
+                },
+                "isError": false
+            })
         }
-        "agent-device" => {
-            let Some(access) = &lease.access else {
-                return tool_text_err("lease has no active access endpoints");
-            };
-            let (Some(url), Some(tok)) = (&access.agent_device_url, &access.agent_device_token) else {
-                return tool_text_err("lease does not have agent_device enabled; re-lease with agent_device=true");
-            };
-            let state_dir = ad_state_dir(&lease.id);
-            run_ad_captured(state.runner.as_ref(), &lease.id, &state_dir, url, tok, &cmd_args)
-                .await
-                .map_err(|e| e.to_string())
-        }
-        other => return tool_text_err(format!("unsupported tool `{other}`")),
-    };
-
-    match output {
-        Ok(out) => {
-            let payload = json!({
-                "status": out.status,
-                "success": out.success(),
-                "stdout": out.stdout_str(),
-                "stderr": out.stderr_str(),
-            });
-            tool_structured(&payload, !out.success())
-        }
-        Err(e) => tool_text_err(format!("run_on_device failed: {e}")),
+        Err(e) => tool_text_err(format!("screenshot_device failed: {e}")),
     }
 }
 
 async fn tool_agent_device(state: &McpState, args: &Value) -> Value {
-    let Some(lease_id) = args
-        .get("lease_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return tool_text_err("agent_device requires `lease_id`");
+    let lease_id = match resolve_lease_id(state, args, "agent_device") {
+        Ok(id) => id,
+        Err(msg) => return tool_text_err(msg),
     };
 
-    let lease = match state.client.get_lease(lease_id).await {
+    let lease = match state.client.get_lease(&lease_id).await {
         Ok(l) => l,
         Err(e) => return tool_text_err(format!("lookup lease {lease_id} failed: {e}")),
     };
@@ -2388,232 +1147,79 @@ async fn tool_agent_device(state: &McpState, args: &Value) -> Value {
     }
 }
 
-async fn tool_install_app(state: &McpState, args: &Value) -> Value {
-    let Some(lease_id) = args
-        .get("lease_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return tool_text_err("install_app requires `lease_id`");
+async fn tool_run_on_device(state: &McpState, args: &Value) -> Value {
+    let lease_id = match resolve_lease_id(state, args, "run_on_device") {
+        Ok(id) => id,
+        Err(msg) => return tool_text_err(msg),
     };
-    let Some(path) = args
-        .get("path")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return tool_text_err("install_app requires `path`");
+    let Some(tool) = args.get("tool").and_then(Value::as_str) else {
+        return tool_text_err("run_on_device requires `tool` ('adb' | 'simctl' | 'agent-device')");
     };
+    let cmd_args = parse_string_vec_arg(args, "args");
+    if cmd_args.is_empty() {
+        return tool_text_err("run_on_device requires a non-empty `args` array");
+    }
 
-    let lease = match state.client.get_lease(lease_id).await {
+    let lease = match state.client.get_lease(&lease_id).await {
         Ok(l) => l,
         Err(e) => return tool_text_err(format!("lookup lease {lease_id} failed: {e}")),
     };
     if lease.ended_at.is_some() {
         return tool_text_err(format!("lease {lease_id} has already ended"));
     }
-    let dev = lookup_device(state, &lease.device_id).await;
 
-    match lease.platform {
-        Platform::Android => {
+    let output = match tool {
+        "simctl" => {
+            let dev = lookup_device(state, &lease.device_id).await;
+            let target = match resolve_local_simctl_target(state, &lease, dev.as_ref()) {
+                Ok(t) => t,
+                Err(msg) => return tool_text_err(msg),
+            };
+            run_simctl_captured(
+                state.runner.as_ref(),
+                &target.udid,
+                target.device_set.as_deref(),
+                &cmd_args,
+            )
+            .await
+            .map_err(|e| format!("{e:#}"))
+        }
+        "adb" => {
+            let dev = lookup_device(state, &lease.device_id).await;
             let target = match resolve_android_adb_target(state, &lease, dev.as_ref()).await {
                 Ok(t) => t,
                 Err(msg) => return tool_text_err(msg),
             };
-            let cmd = vec!["install".to_string(), "-r".to_string(), path.to_string()];
-            match run_adb_captured(state.runner.as_ref(), &target.serial, target.adb_port, &cmd).await {
-                Ok(out) => tool_structured(
-                    &json!({
-                        "ok": out.success(),
-                        "lease_id": lease.id,
-                        "device_id": lease.device_id,
-                        "method": "adb",
-                        "path": path,
-                        "status": out.status,
-                        "stdout": out.stdout_str(),
-                        "stderr": out.stderr_str(),
-                    }),
-                    !out.success(),
-                ),
-                Err(e) => tool_text_err(format!("install_app via adb failed: {e:#}")),
-            }
-        }
-        Platform::Ios => {
-            if let Ok(target) = resolve_local_simctl_target(state, &lease, dev.as_ref()) {
-                let cmd = vec!["install".to_string(), path.to_string()];
-                return match run_simctl_captured(
-                    state.runner.as_ref(),
-                    &target.udid,
-                    target.device_set.as_deref(),
-                    &cmd,
-                )
+            run_adb_captured(state.runner.as_ref(), &target.serial, target.adb_port, &cmd_args)
                 .await
-                {
-                    Ok(out) => tool_structured(
-                        &json!({
-                            "ok": out.success(),
-                            "lease_id": lease.id,
-                            "device_id": lease.device_id,
-                            "method": "simctl",
-                            "path": path,
-                            "status": out.status,
-                            "stdout": out.stdout_str(),
-                            "stderr": out.stderr_str(),
-                        }),
-                        !out.success(),
-                    ),
-                    Err(e) => tool_text_err(format!("install_app via simctl failed: {e:#}")),
-                };
-            }
-            let Some(access) = lease.access.as_ref().filter(|a| a.agent_device_url.is_some()) else {
-                return tool_text_err(
-                    "remote or physical iOS install requires agent_device enabled on the lease (re-lease with agent_device=true)",
-                );
+                .map_err(|e| format!("{e:#}"))
+        }
+        "agent-device" => {
+            let Some(access) = &lease.access else {
+                return tool_text_err("lease has no active access endpoints");
             };
-            let params = json!({
-                "session": format!("farm-{}", lease.id),
-                "command": "install",
-                "positionals": [path],
-                "flags": {},
+            let (Some(url), Some(tok)) = (&access.agent_device_url, &access.agent_device_token) else {
+                return tool_text_err("lease does not have agent_device enabled; re-lease with agent_device=true");
+            };
+            let state_dir = ad_state_dir(&lease.id);
+            run_ad_captured(state.runner.as_ref(), &lease.id, &state_dir, url, tok, &cmd_args)
+                .await
+                .map_err(|e| e.to_string())
+        }
+        other => return tool_text_err(format!("unsupported tool `{other}`")),
+    };
+
+    match output {
+        Ok(out) => {
+            let payload = json!({
+                "status": out.status,
+                "success": out.success(),
+                "stdout": out.stdout_str(),
+                "stderr": out.stderr_str(),
             });
-            match state
-                .client
-                .agent_device_rpc(access, "agent_device.command", params)
-                .await
-            {
-                Ok(res) => tool_text_ok(&json!({
-                    "ok": true,
-                    "lease_id": lease.id,
-                    "device_id": lease.device_id,
-                    "method": "agent_device_rpc",
-                    "path": path,
-                    "result": res,
-                })),
-                Err(e) => tool_text_err(format!(
-                    "install_app via agent_device_rpc failed: {e} (hint: for remote iOS hosts, a local file on this machine requires upload via `/upload/preflight` — run `run_on_device(tool=\"agent-device\", args=[\"install\", \"{path}\"])` or `farm install` with a local `agent-device` CLI, or pass an app path accessible on the remote agent host)"
-                )),
-            }
+            tool_structured(&payload, !out.success())
         }
-    }
-}
-
-async fn tool_open_url(state: &McpState, args: &Value) -> Value {
-    let Some(lease_id) = args
-        .get("lease_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return tool_text_err("open_url requires `lease_id`");
-    };
-    let Some(url) = args
-        .get("url")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return tool_text_err("open_url requires `url`");
-    };
-    if url.bytes().any(|b| matches!(b, b'\0' | b'\r' | b'\n')) {
-        return tool_text_err("open_url `url` must not contain NUL or newline characters");
-    }
-
-    let lease = match state.client.get_lease(lease_id).await {
-        Ok(l) => l,
-        Err(e) => return tool_text_err(format!("lookup lease {lease_id} failed: {e}")),
-    };
-    if lease.ended_at.is_some() {
-        return tool_text_err(format!("lease {lease_id} has already ended"));
-    }
-    let dev = lookup_device(state, &lease.device_id).await;
-
-    match lease.platform {
-        Platform::Android => {
-            let target = match resolve_android_adb_target(state, &lease, dev.as_ref()).await {
-                Ok(t) => t,
-                Err(msg) => return tool_text_err(msg),
-            };
-            let cmd = vec![
-                "shell".to_string(),
-                "am".to_string(),
-                "start".to_string(),
-                "-a".to_string(),
-                "android.intent.action.VIEW".to_string(),
-                "-d".to_string(),
-                safe_adb_shell_arg(url),
-            ];
-            match run_adb_captured(state.runner.as_ref(), &target.serial, target.adb_port, &cmd).await {
-                Ok(out) => tool_structured(
-                    &json!({
-                        "ok": out.success(),
-                        "lease_id": lease.id,
-                        "device_id": lease.device_id,
-                        "method": "adb",
-                        "url": url,
-                        "status": out.status,
-                        "stdout": out.stdout_str(),
-                        "stderr": out.stderr_str(),
-                    }),
-                    !out.success(),
-                ),
-                Err(e) => tool_text_err(format!("open_url via adb failed: {e:#}")),
-            }
-        }
-        Platform::Ios => {
-            if let Ok(target) = resolve_local_simctl_target(state, &lease, dev.as_ref()) {
-                let cmd = vec!["openurl".to_string(), url.to_string()];
-                return match run_simctl_captured(
-                    state.runner.as_ref(),
-                    &target.udid,
-                    target.device_set.as_deref(),
-                    &cmd,
-                )
-                .await
-                {
-                    Ok(out) => tool_structured(
-                        &json!({
-                            "ok": out.success(),
-                            "lease_id": lease.id,
-                            "device_id": lease.device_id,
-                            "method": "simctl",
-                            "url": url,
-                            "status": out.status,
-                            "stdout": out.stdout_str(),
-                            "stderr": out.stderr_str(),
-                        }),
-                        !out.success(),
-                    ),
-                    Err(e) => tool_text_err(format!("open_url via simctl failed: {e:#}")),
-                };
-            }
-            let Some(access) = lease.access.as_ref().filter(|a| a.agent_device_url.is_some()) else {
-                return tool_text_err(
-                    "remote or physical iOS open_url requires agent_device enabled on the lease (re-lease with agent_device=true)",
-                );
-            };
-            let params = json!({
-                "session": format!("farm-{}", lease.id),
-                "command": "open",
-                "positionals": [url],
-                "flags": {},
-            });
-            match state
-                .client
-                .agent_device_rpc(access, "agent_device.command", params)
-                .await
-            {
-                Ok(res) => tool_text_ok(&json!({
-                    "ok": true,
-                    "lease_id": lease.id,
-                    "device_id": lease.device_id,
-                    "method": "agent_device_rpc",
-                    "url": url,
-                    "result": res,
-                })),
-                Err(e) => tool_text_err(format!("open_url via agent_device_rpc failed: {e}")),
-            }
-        }
+        Err(e) => tool_text_err(format!("run_on_device failed: {e}")),
     }
 }
 
@@ -2757,11 +1363,10 @@ mod tests {
     use crate::agent::runner::FakeRunner;
 
     #[tokio::test]
-    async fn mcp_protocol_negotiation_tools_resources_prompts_and_logging() {
+    async fn mcp_protocol_negotiation_slim_tools_and_logging() {
         let client = FarmClient::new("http://127.0.0.1:1", None).unwrap();
         let mut state = McpState::with_runner(client, Arc::new(FakeRunner::new()));
 
-        // Negotiates supported client protocol version, falls back to 2025-11-25 on unknown.
         let init_2025 = handle_rpc(
             &mut state,
             r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#,
@@ -2770,9 +1375,10 @@ mod tests {
         .unwrap();
         assert_eq!(init_2025["result"]["protocolVersion"], "2025-06-18");
         assert_eq!(init_2025["result"]["capabilities"]["tools"]["listChanged"], false);
-        assert_eq!(init_2025["result"]["capabilities"]["resources"]["listChanged"], false);
-        assert_eq!(init_2025["result"]["capabilities"]["prompts"]["listChanged"], false);
+        assert!(init_2025["result"]["capabilities"].get("resources").is_none());
+        assert!(init_2025["result"]["capabilities"].get("prompts").is_none());
         assert!(init_2025["result"]["capabilities"]["logging"].is_object());
+        assert!(init_2025["result"]["instructions"].as_str().unwrap().len() < 400);
 
         let init_fallback = handle_rpc(
             &mut state,
@@ -2782,47 +1388,31 @@ mod tests {
         .unwrap();
         assert_eq!(init_fallback["result"]["protocolVersion"], "2025-11-25");
 
-        // All 18 tools expose annotations + inputSchema + outputSchema.
         let tools_resp = handle_rpc(&mut state, r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#)
             .await
             .unwrap();
         let tools = tools_resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 18);
+        assert_eq!(tools.len(), 6);
+        let serialized_len = serde_json::to_string(&tools_resp).unwrap().len();
+        assert!(
+            serialized_len < 2800,
+            "slim tools/list payload should stay compact, got {serialized_len} bytes"
+        );
         for tool in tools {
-            assert!(tool["annotations"]["title"].is_string());
             assert!(tool["annotations"]["readOnlyHint"].is_boolean());
-            assert!(tool["annotations"]["destructiveHint"].is_boolean());
-            assert!(tool["annotations"]["idempotentHint"].is_boolean());
-            assert!(tool["annotations"]["openWorldHint"].is_boolean());
             assert_eq!(tool["inputSchema"]["type"], "object");
-            assert_eq!(tool["outputSchema"]["type"], "object");
+            assert!(tool.get("outputSchema").is_none());
         }
 
-        // All 6 resources advertised, starting with farm://instructions.
+        // Removed resources/prompts return method-not-found.
         let res_list = handle_rpc(&mut state, r#"{"jsonrpc":"2.0","id":4,"method":"resources/list"}"#)
             .await
             .unwrap();
-        let resources = res_list["result"]["resources"].as_array().unwrap();
-        assert_eq!(resources.len(), 6);
-        assert_eq!(resources[0]["uri"], URI_INSTRUCTIONS);
-
-        // All 3 prompts advertised and retrievable.
+        assert_eq!(res_list["error"]["code"], -32601);
         let prompts_list = handle_rpc(&mut state, r#"{"jsonrpc":"2.0","id":5,"method":"prompts/list"}"#)
             .await
             .unwrap();
-        let prompts = prompts_list["result"]["prompts"].as_array().unwrap();
-        assert_eq!(prompts.len(), 3);
-
-        for name in [PROMPT_MOBILE_E2E, PROMPT_VISUAL_QA, PROMPT_DEBUG_CRASH] {
-            let req = json!({
-                "jsonrpc": "2.0",
-                "id": name,
-                "method": "prompts/get",
-                "params": { "name": name, "arguments": { "platform": "ios" } }
-            });
-            let resp = handle_rpc(&mut state, &req.to_string()).await.unwrap();
-            assert_ne!(resp["result"]["messages"].as_array().unwrap().len(), 0);
-        }
+        assert_eq!(prompts_list["error"]["code"], -32601);
 
         // logging/setLevel validation.
         let log_ok = handle_rpc(
@@ -2862,16 +1452,37 @@ mod tests {
     }
 
     #[test]
-    fn safe_adb_shell_arg_protects_metacharacters() {
+    fn resolve_lease_id_defaults_to_single_held_lease() {
+        let client = FarmClient::new("http://127.0.0.1:1", None).unwrap();
+        let state = McpState::with_runner(client, Arc::new(FakeRunner::new()));
+
+        assert!(resolve_lease_id(&state, &json!({}), "screenshot_device").is_err());
         assert_eq!(
-            safe_adb_shell_arg("https://example.com/home"),
-            "https://example.com/home"
+            resolve_lease_id(&state, &json!({ "lease_id": "explicit" }), "screenshot_device").unwrap(),
+            "explicit"
         );
-        assert_eq!(
-            safe_adb_shell_arg("https://example.com/a?x=1&y=2"),
-            "'https://example.com/a?x=1&y=2'"
-        );
-        assert_eq!(safe_adb_shell_arg("myapp://o'reilly;id"), "'myapp://o'\\''reilly;id'");
+
+        let lease = |id: &str| LeaseView {
+            id: id.into(),
+            device_id: format!("dev-{id}"),
+            platform: Platform::Ios,
+            device_name: "Test".into(),
+            principal: "alice".into(),
+            purpose: None,
+            run_id: None,
+            label: None,
+            created_at: 100,
+            expires_at: 1900,
+            ended_at: None,
+            end_reason: None,
+            sticky_hit: false,
+            access: None,
+        };
+        state.track_lease(lease("l-1"));
+        assert_eq!(resolve_lease_id(&state, &json!({}), "agent_device").unwrap(), "l-1");
+
+        state.track_lease(lease("l-2"));
+        assert!(resolve_lease_id(&state, &json!({}), "agent_device").is_err());
     }
 
     #[tokio::test]
@@ -2951,68 +1562,66 @@ mod tests {
             sticky_hit: false,
             access: Some(Access {
                 adb: adb.map(str::to_string),
+                agent_device_url: None,
+                agent_device_token: None,
                 device_selector: sel.map(str::to_string),
-                ..Access::default()
+                stream_url: None,
+                mjpeg_url: None,
+                input_ws_url: None,
+                screenshot_url: None,
             }),
         };
 
-        let local_state = McpState::with_runner(
-            FarmClient::new("http://127.0.0.1:8780", None).unwrap(),
+        // Remote hub rejects local simctl with actionable guidance.
+        let remote = McpState::with_runner(
+            FarmClient::new("https://farm.example.ts.net", None).unwrap(),
             Arc::new(FakeRunner::new()),
         );
-        let remote_runner = Arc::new(FakeRunner::new());
-        let remote_state = McpState::with_runner(
-            FarmClient::new("https://farm.example.com", None).unwrap(),
-            remote_runner.clone(),
-        );
+        let sim_dev = make_dev(Platform::Ios, DriverKind::IosSimulator, "UDID-1", BTreeMap::new());
+        let sim_lease = make_lease(Platform::Ios, "ios-UDID-1", None, Some("UDID-1"));
+        let err = resolve_local_simctl_target(&remote, &sim_lease, Some(&sim_dev))
+            .err()
+            .unwrap();
+        assert!(err.contains("remote"));
 
-        // simctl: allowed on local IosSimulator, reads props["simctl_device_set"].
-        let sim_dev = make_dev(
-            Platform::Ios,
-            DriverKind::IosSimulator,
-            "11111111-1111-4111-8111-111111111111",
-            BTreeMap::from([("simctl_device_set".into(), "/custom/set".into())]),
+        // Local hub rejects physical iOS / vphone for simctl.
+        let local = McpState::with_runner(
+            FarmClient::new("http://127.0.0.1:57380", None).unwrap(),
+            Arc::new(FakeRunner::new()),
         );
-        let sim_lease = make_lease(
-            Platform::Ios,
-            &sim_dev.info.id,
-            None,
-            Some("11111111-1111-4111-8111-111111111111"),
-        );
-        let ok_sim = resolve_local_simctl_target(&local_state, &sim_lease, Some(&sim_dev)).unwrap();
-        assert_eq!(ok_sim.udid, "11111111-1111-4111-8111-111111111111");
-        assert_eq!(ok_sim.device_set.as_deref(), Some("/custom/set"));
+        let phys_dev = make_dev(Platform::Ios, DriverKind::IosPhysical, "PHYS-1", BTreeMap::new());
+        let phys_lease = make_lease(Platform::Ios, "ios-PHYS-1", None, Some("PHYS-1"));
+        let err_phys = resolve_local_simctl_target(&local, &phys_lease, Some(&phys_dev))
+            .err()
+            .unwrap();
+        assert!(err_phys.contains("ios-physical"));
 
-        // simctl: rejected on remote hub, physical iPhone, and vphone.
-        assert!(resolve_local_simctl_target(&remote_state, &sim_lease, Some(&sim_dev)).is_err());
-        let vphone_dev = make_dev(Platform::Ios, DriverKind::Vphone, "vm-1", BTreeMap::new());
-        assert!(resolve_local_simctl_target(&local_state, &sim_lease, Some(&vphone_dev)).is_err());
-        let phys_dev = make_dev(Platform::Ios, DriverKind::IosPhysical, "00008030", BTreeMap::new());
-        assert!(resolve_local_simctl_target(&local_state, &sim_lease, Some(&phys_dev)).is_err());
+        // Local hub resolves simulator UDID + isolated device set.
+        let mut props = BTreeMap::new();
+        props.insert("simctl_device_set".into(), "/tmp/farm-set".into());
+        let sim_set_dev = make_dev(Platform::Ios, DriverKind::IosSimulator, "UDID-2", props);
+        let target = resolve_local_simctl_target(&local, &sim_lease, Some(&sim_set_dev)).unwrap();
+        assert_eq!(target.udid, "UDID-1");
+        assert_eq!(target.device_set.as_deref(), Some("/tmp/farm-set"));
 
-        // adb: bridged remote target auto-connects and uses adb_port = None (never leaks 5038!).
-        let emu_dev = make_dev(
-            Platform::Android,
-            DriverKind::AndroidEmulator,
-            "emulator-5586",
-            BTreeMap::from([("adb_server_port".into(), "5038".into())]),
+        // Remote ADB bridge auto-runs `adb connect host:port` and returns adb_port=None.
+        let runner = Arc::new(FakeRunner::new());
+        runner.push_ok(b"connected to 100.64.0.9:15001\n");
+        let bridge_state = McpState::with_runner(
+            FarmClient::new("https://farm.example.ts.net", None).unwrap(),
+            runner.clone(),
         );
-        let bridge_lease = make_lease(Platform::Android, &emu_dev.info.id, Some("100.64.0.10:15001"), None);
-        remote_runner.push_ok(b"connected to 100.64.0.10:15001\n".to_vec());
-        let bridged = resolve_android_adb_target(&remote_state, &bridge_lease, Some(&emu_dev))
+        let bridge_lease = make_lease(Platform::Android, "android-S1", Some("100.64.0.9:15001"), None);
+        let adb_t = resolve_android_adb_target(&bridge_state, &bridge_lease, None)
             .await
             .unwrap();
-        assert_eq!(bridged.serial, "100.64.0.10:15001");
-        assert_eq!(bridged.adb_port, None);
-        assert_eq!(remote_runner.recorded().len(), 1);
-        assert_eq!(remote_runner.recorded()[0].args, vec!["connect", "100.64.0.10:15001"]);
-
-        // adb: local non-bridge emulator uses props["adb_server_port"] = Some(5038).
-        let local_emu_lease = make_lease(Platform::Android, &emu_dev.info.id, None, Some("emulator-5586"));
-        let local_adb = resolve_android_adb_target(&local_state, &local_emu_lease, Some(&emu_dev))
-            .await
-            .unwrap();
-        assert_eq!(local_adb.serial, "emulator-5586");
-        assert_eq!(local_adb.adb_port, Some(5038));
+        assert_eq!(adb_t.serial, "100.64.0.9:15001");
+        assert_eq!(adb_t.adb_port, None);
+        assert!(
+            runner
+                .recorded()
+                .iter()
+                .any(|c| c.program == "adb" && c.args == vec!["connect", "100.64.0.9:15001"])
+        );
     }
 }

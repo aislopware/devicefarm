@@ -38,11 +38,10 @@ fuzz_target!(|data: &[u8]| {
                 Some(
                     "list_devices"
                         | "lease_device"
-                        | "lease_status"
-                        | "run_on_device"
-                        | "rotate_device"
                         | "release_device"
                         | "screenshot_device"
+                        | "agent_device"
+                        | "run_on_device"
                 )
             )
     });

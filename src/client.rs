@@ -29,7 +29,7 @@ use crate::passthrough::{
     is_bridge_adb_target, run_adb_captured, run_simctl_captured,
 };
 use crate::proto::{DeviceKind, DeviceView, DriverKind, LeaseMode, LeaseRequest, LeaseView, Platform};
-use crate::setup::{SetupTarget, instructions_json, instructions_markdown, run_setup_with_mcp};
+use crate::setup::{SetupTarget, run_setup};
 use crate::tui::{self, TuiArgs};
 use crate::util::{fmt_ts, is_loopback_url, local_state_dir};
 
@@ -185,9 +185,7 @@ pub enum Cmd {
     },
     /// Start the stdio MCP JSON-RPC 2.0 server for AI coding agents.
     Mcp,
-    /// Print concise operating instructions for AI coding agents.
-    Instructions,
-    /// Install the `farm` SKILL.md and print/install MCP setup for Onicode, Claude Code, Codex, and Antigravity.
+    /// Register the `farm` MCP server for Onicode, Claude Code, Codex, and Antigravity.
     Setup {
         /// One or more targets (defaults to all targets).
         #[arg(long, value_enum)]
@@ -195,8 +193,8 @@ pub enum Cmd {
         /// Preview paths and snippets without writing files.
         #[arg(long)]
         dry_run: bool,
-        /// Also register the `farm` MCP server in each target's MCP configuration file.
-        #[arg(long)]
+        /// Deprecated no-op alias (MCP is now always installed by `farm setup`).
+        #[arg(long, hide = true)]
         install_mcp: bool,
     },
     /// Print sha256 of a token read from stdin (for hub.toml config).
@@ -1171,29 +1169,18 @@ async fn run_inner(conn: Conn, cmd: Cmd) -> CliResult<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Instructions => {
-            if want_json {
-                print_json(&instructions_json())?;
-            } else {
-                print!("{}", instructions_markdown());
-            }
-            Ok(ExitCode::SUCCESS)
-        }
         Cmd::Setup {
             target,
             dry_run,
-            install_mcp,
+            install_mcp: _,
         } => {
-            let results = run_setup_with_mcp(&target, dry_run, install_mcp)?;
+            let results = run_setup(&target, dry_run)?;
             if want_json {
                 print_json(&results)?;
             } else {
                 for r in &results {
                     let verb = if r.dry_run { "would write" } else { "wrote" };
-                    println!("{}: {verb} {}", r.target.as_str(), r.skill_path);
-                    if let Some(mcp_path) = &r.mcp_config_path {
-                        println!("  mcp config: {verb} {mcp_path}");
-                    }
+                    println!("{}: {verb} {}", r.target.as_str(), r.mcp_config_path);
                     if let Some(cli) = &r.mcp_cli_command {
                         println!("  register MCP via CLI: {cli}");
                     }
